@@ -155,7 +155,11 @@ def build(data, segmentation):
     source = data / 'documents.jsonl'
     if not source.exists():
         raise RuntimeError('No documents.jsonl. Crawl/export your dataset first.')
-    run('scripts/lucene.py', 'index', '--input', source,
+    # desc (description text) + blink (backlinks) from olinks; adds linked pages
+    # that were never extracted. No network access.
+    enriched = data / 'extract-new.jsonl'
+    run('-m', 'hust_collect', '--data-dir', data, 'extract-new', '--input', source, '--output', enriched)
+    run('scripts/lucene.py', 'index', '--input', enriched,
         '--index', data / 'lucene-index', '--output', data / 'search-output',
         '--segmentation', segmentation)
 

@@ -72,7 +72,8 @@ def first(tree, xpath: str) -> str:
 def outgoing_links(tree, url: str) -> list[dict]:
     """Keep link evidence including external destinations; crawl scope is separate.
 
-    atext: visible anchor text. etext: visible text of its immediate parent.
+    atext: visible anchor text, or alt/title/aria-label for image links.
+    etext: visible text of its immediate parent.
     Preserve order, repeated anchors and fragments for compatibility with the sample.
     """
     bases = tree.xpath('//base/@href')
@@ -92,7 +93,12 @@ def outgoing_links(tree, url: str) -> list[dict]:
         except ValueError:
             continue
         parent = anchor.getparent()
-        links.append({'atext': clean_node(anchor), 'dest': destination,
+        text = clean_node(anchor)
+        if not text:
+            # Image or icon links: the alt/title/aria-label is the anchor's description.
+            labels = anchor.xpath('@aria-label | @title | .//img/@alt | .//img/@title')
+            text = next((normalize_text(str(v)) for v in labels if normalize_text(str(v))), '')
+        links.append({'atext': text, 'dest': destination,
                       'etext': clean_node(parent) if parent is not None else clean_node(anchor)})
     return links
 

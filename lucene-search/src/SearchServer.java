@@ -21,6 +21,7 @@ final class SearchServer implements AutoCloseable {
     final Path web;
     volatile long refreshed;
     volatile boolean nlpLoaded;
+    final SpellSuggester spell = new SpellSuggester();
 
     SearchServer(Path index, Path web) throws Exception {
         this.web = web.toAbsolutePath().normalize();
@@ -38,6 +39,14 @@ final class SearchServer implements AutoCloseable {
         });
         IndexSearcher searcher = acquire();
         try { ensureNlp(searcher); } finally { manager.release(searcher); }
+        // Build the accent table for spelling suggestions without delaying start-up.
+        Thread warm = new Thread(() -> {
+            try {
+                IndexSearcher s = acquire();
+                try { spell.spellings(s.getIndexReader()); } finally { manager.release(s); }
+            } catch (Exception ignored) {}
+        }, "spell-warmup");
+        warm.setDaemon(true); warm.start();
     }
 
     synchronized void ensureNlp(IndexSearcher searcher) throws Exception {
@@ -92,6 +101,22 @@ final class SearchServer implements AutoCloseable {
         return data;
     }
 
+    static Query filter(String host, String type) {
+        if (host.isEmpty() && type.equals("all")) return null;
+        BooleanQuery.Builder f = new BooleanQuery.Builder().add(new MatchAllDocsQuery(), BooleanClause.Occur.FILTER);
+        if (!host.isEmpty()) f.add(new TermQuery(new Term("domain", host)), BooleanClause.Occur.FILTER);
+        if (type.equals("other")) {
+            f.add(new TermQuery(new Term("file_type", "html")), BooleanClause.Occur.MUST_NOT);
+            f.add(new TermQuery(new Term("file_type", "pdf")), BooleanClause.Occur.MUST_NOT);
+        } else if (!type.equals("all")) f.add(new TermQuery(new Term("file_type", type)), BooleanClause.Occur.FILTER);
+        return f.build();
+    }
+
+    static Query filtered(Query base, Query filter) {
+        if (filter == null) return base;
+        return new BooleanQuery.Builder().add(base, BooleanClause.Occur.MUST).add(filter, BooleanClause.Occur.FILTER).build();
+    }
+
     Map<String,Object> search(IndexSearcher searcher, Map<String,String> p, boolean export) throws Exception {
         long start = System.nanoTime();
         String text = p.getOrDefault("q", "").strip();
@@ -109,17 +134,23 @@ final class SearchServer implements AutoCloseable {
         if (!Set.of("all", "html", "pdf", "other").contains(type))
             throw new IllegalArgumentException("Loại tài liệu không hợp lệ.");
         ensureNlp(searcher);
-        Query base = HustSearch.query(text, analyzer, false, mode);
-        BooleanQuery.Builder filtered = new BooleanQuery.Builder().add(base, BooleanClause.Occur.MUST);
-        if (!host.isEmpty()) filtered.add(new TermQuery(new Term("domain", host)), BooleanClause.Occur.FILTER);
-        if (!type.equals("all")) {
-            if (type.equals("other")) {
-                filtered.add(new TermQuery(new Term("file_type", "html")), BooleanClause.Occur.MUST_NOT);
-                filtered.add(new TermQuery(new Term("file_type", "pdf")), BooleanClause.Occur.MUST_NOT);
-            } else filtered.add(new TermQuery(new Term("file_type", type)), BooleanClause.Occur.FILTER);
+        Query filter = filter(host, type);
+        boolean exact = p.getOrDefault("exact", "").equals("1");
+        String original = text;
+        DistinctResults grouped = DistinctResults.collect(searcher, filtered(HustSearch.query(text, analyzer, false, mode), filter));
+        // Spelling: suggest when the correction finds more; if nothing matched, show its results directly.
+        SpellSuggester.Result suggestion = export ? null : spell.suggest(searcher, filter, text, mode, analyzer);
+        long suggestionHits = 0;
+        if (suggestion != null) {
+            suggestionHits = SpellSuggester.count(searcher, filter, suggestion.text, mode, analyzer);
+            long originalHits = grouped.matchedDocuments;
+            if (suggestionHits == 0 || (suggestion.typo && suggestionHits <= originalHits)) suggestion = null;
         }
-        Query query = filtered.build();
-        DistinctResults grouped = DistinctResults.collect(searcher, query);
+        boolean corrected = false;
+        if (suggestion != null && grouped.matchedDocuments == 0 && !exact) {
+            text = suggestion.text; corrected = true;
+            grouped = DistinctResults.collect(searcher, filtered(HustSearch.query(text, analyzer, false, mode), filter));
+        }
         int total = grouped.groups.size();
         int offset = (page - 1) * size;
         List<Map<String,Object>> results = new ArrayList<>();
@@ -130,12 +161,15 @@ final class SearchServer implements AutoCloseable {
                 Map<String,Object> item = document(d, false);
                 item.put("rank", i + 1); item.put("score", hit.score);
                 item.put("duplicate_count", hit.copies); item.put("dedup_key", hit.key);
-                item.put("snippet", HustSearch.snippet(d.get("content"), text, analyzer));
+                item.put("snippet", HustSearch.snippet(HustSearch.bodyOrDesc(d), text, analyzer));
                 results.add(item);
             }
         }
         Map<String,Object> response = new LinkedHashMap<>();
         response.put("query", text); response.put("total_hits", total);
+        response.put("phrases", new HustSearch.ParsedQuery(text).phrases);
+        response.put("corrected_from", corrected ? original : null);
+        response.put("suggestion", corrected || suggestion == null ? null : suggestion.text);
         response.put("matched_documents", grouped.matchedDocuments);
         response.put("duplicates_hidden", grouped.matchedDocuments - total);
         response.put("page", page); response.put("size", size);
@@ -151,6 +185,9 @@ final class SearchServer implements AutoCloseable {
         Map<String,Object> item = new LinkedHashMap<>();
         for (String field : List.of("id", "title", "url", "domain", "published_at", "file_type"))
             item.put(field, Optional.ofNullable(d.get(field)).orElse(""));
+        // Third part of the search text: description from pages linking here.
+        String desc = Optional.ofNullable(d.get("anchor")).orElse("");
+        item.put("desc", full ? desc : desc.substring(0, Math.min(desc.length(), 300)));
         if (full) {
             String content = Optional.ofNullable(d.get("content")).orElse("");
             item.put("content", content.substring(0, Math.min(content.length(), 200000)));

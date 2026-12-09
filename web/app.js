@@ -2,8 +2,10 @@
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 const number = new Intl.NumberFormat('vi-VN');
-const state = {q: '', domain: '', type: 'all', mode: 'all', page: 1};
+const state = {q: '', domain: '', type: 'all', mode: 'all', page: 1, exact: ''};
 let searchController, documentController;
+// Query actually searched (may be the spelling correction), used for highlighting.
+let shownQuery = '';
 
 function node(tag, className, text) {
   const el = document.createElement(tag);
@@ -12,10 +14,31 @@ function node(tag, className, text) {
   return el;
 }
 function fold(s) { return s.normalize('NFD').replace(/\p{M}/gu, '').replace(/đ/g, 'd').replace(/Đ/g, 'D').toLowerCase(); }
+const WORD = /[\p{L}\p{N}]+/gu;
+function queryParts(q) {
+  const phrases = [];
+  const free = q.replace(/["“”]([^"“”]*)(?:["“”]|$)/g, (m, p) => { phrases.push(p); return ' '; });
+  return {phrases: phrases.map(p => fold(p).match(WORD) || []).filter(p => p.length), free: new Set(fold(free).match(WORD) || [])};
+}
+// Highlight whole "..." phrases where they occur, and single free-text words.
 function highlight(el, text) {
-  const tokens = [...new Set(fold(state.q).match(/[\p{L}\p{N}]+/gu) || [])];
+  const {phrases, free} = queryParts(shownQuery || state.q);
   const parts = text.split(/([\p{L}\p{N}\p{M}]+)/u);
-  for (const part of parts) el.append(tokens.includes(fold(part)) ? node('mark', '', part) : document.createTextNode(part));
+  const words = []; // indexes of word parts
+  for (let i = 1; i < parts.length; i += 2) words.push(i);
+  const folded = words.map(i => fold(parts[i]));
+  const marked = new Set();
+  words.forEach((i, k) => { if (free.has(folded[k])) marked.add(i); });
+  for (const phrase of phrases) {
+    for (let k = 0; k + phrase.length <= folded.length; k++) {
+      if (phrase.every((w, j) => folded[k + j] === w)) for (let i = words[k]; i <= words[k + phrase.length - 1]; i++) marked.add(i);
+    }
+  }
+  let current = null;
+  parts.forEach((part, i) => {
+    if (marked.has(i)) { if (!current) { current = node('mark'); el.append(current); } current.append(part); }
+    else { current = null; el.append(document.createTextNode(part)); }
+  });
 }
 function dateText(value) {
   if (!value) return '';
@@ -37,7 +60,9 @@ async function api(path, signal) {
   return data;
 }
 function params(extra = {}) {
-  return new URLSearchParams({...state, ...extra});
+  const p = new URLSearchParams({...state, ...extra});
+  if (!state.exact) p.delete('exact');
+  return p;
 }
 function syncControls() {
   $('#query').value = state.q;
@@ -49,7 +74,10 @@ function fromUrl() {
   const p = new URLSearchParams(location.search);
   state.q = (p.get('q') || '').trim().slice(0, 300);
   state.domain = p.get('domain') || '';
-  state.mode = ['all', 'any', 'phrase'].includes(p.get('mode')) ? p.get('mode') : 'all';
+  state.mode = p.get('mode') === 'any' ? 'any' : 'all';
+  // Old links with mode=phrase become the "..." syntax.
+  if (p.get('mode') === 'phrase' && state.q && !state.q.includes('"')) state.q = `"${state.q}"`;
+  state.exact = p.get('exact') === '1' ? '1' : '';
   state.type = ['all', 'html', 'pdf', 'other'].includes(p.get('type')) ? p.get('type') : 'all';
   state.page = Math.max(1, Math.min(1000, parseInt(p.get('page'), 10) || 1));
   syncControls();
@@ -93,7 +121,7 @@ function filterChips() {
   const items = [];
   if (state.domain) items.push(['domain', state.domain, '']);
   if (state.type !== 'all') items.push(['type', {html: 'Trang web', pdf: 'PDF', other: 'Tài liệu khác'}[state.type], 'all']);
-  if (state.mode !== 'all') items.push(['mode', state.mode === 'any' ? 'Ít nhất một từ' : 'Đúng cụm từ', 'all']);
+  if (state.mode !== 'all') items.push(['mode', 'Ít nhất một từ', 'all']);
   for (const [key, label, fallback] of items) {
     const chip = node('button', 'filter-chip', label);
     chip.type = 'button'; chip.setAttribute('aria-label', `Bỏ bộ lọc ${label}`);
@@ -113,7 +141,9 @@ function resultCard(item) {
   if (item.duplicate_count > 1) meta.append(node('span', 'duplicate-note', `Đã gộp ${number.format(item.duplicate_count)} bản trùng`));
   const heading = node('h3');
   const title = node('button', 'result-title'); title.type = 'button';
-  const text = node('span'); highlight(text, item.title || 'Tài liệu không có tiêu đề'); title.append(text);
+  // Pages known only from links have no title: name them by how other pages describe them.
+  const label = item.title || (item.desc || '').split(' | ')[0] || 'Tài liệu không có tiêu đề';
+  const text = node('span'); highlight(text, label); title.append(text);
   title.addEventListener('click', () => openDocument(item)); heading.append(title);
   const snippet = node('p', 'result-snippet'); highlight(snippet, item.snippet || '');
   const bottom = node('div', 'result-bottom');
@@ -121,7 +151,61 @@ function resultCard(item) {
   preview.addEventListener('click', () => openDocument(item)); bottom.append(preview);
   const url = safeUrl(item.url);
   if (url) { const a = node('a', '', 'Mở trang gốc ↗'); a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; bottom.append(a); }
-  row.append(meta, heading, snippet, bottom); return row;
+  row.append(meta, heading);
+  const link = safeUrl(item.url);
+  if (link) row.append(node('div', 'result-url', displayUrl(link)));
+  row.append(snippet);
+  if (item.desc && item.title) {
+    const intro = node('div', 'result-desc');
+    const introText = node('p', 'result-desc-text'); introText.append(node('strong', '', 'Giới thiệu: '));
+    const descSpan = node('span'); highlight(descSpan, item.desc); introText.append(descSpan); intro.append(introText);
+    if (item.desc.length > 160) {
+      const more = node('button', 'desc-toggle', 'Xem thêm'); more.type = 'button'; more.setAttribute('aria-expanded', 'false');
+      more.addEventListener('click', () => {
+        const open = intro.classList.toggle('open');
+        more.textContent = open ? 'Thu gọn' : 'Xem thêm'; more.setAttribute('aria-expanded', String(open));
+      });
+      intro.append(more);
+    }
+    row.append(intro);
+  }
+  row.append(bottom); return row;
+}
+function displayUrl(url) {
+  const u = new URL(url);
+  const path = decodeURIComponent(u.pathname).replace(/\/$/, '');
+  const parts = path.split('/').filter(Boolean);
+  const shown = parts.length > 3 ? [parts[0], '…', parts[parts.length - 1]] : parts;
+  return [u.hostname, ...shown].join(' › ');
+}
+// Word-level comparison: the corrected words are emphasised, as in "Có phải bạn muốn tìm".
+function emphasised(text, original) {
+  const words = text.match(/[\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+/gu) || [];
+  const before = (original.match(/[\p{L}\p{M}\p{N}]+/gu) || []).map(w => w.toLowerCase());
+  const fragment = document.createDocumentFragment(); let i = 0;
+  for (const w of words) {
+    if (!/[\p{L}\p{N}]/u.test(w)) { fragment.append(document.createTextNode(w)); continue; }
+    fragment.append(w.toLowerCase() !== before[i] ? node('strong', '', w) : document.createTextNode(w)); i++;
+  }
+  return fragment;
+}
+function spelling(data) {
+  const root = $('#spelling'); root.replaceChildren(); root.hidden = true;
+  if (data.corrected_from) {
+    const line = node('p', 'spelling-main');
+    line.append('Đang hiển thị kết quả cho ');
+    const em = node('em'); em.append(emphasised(data.query, data.corrected_from)); line.append(em);
+    const sub = node('p', 'spelling-sub', `Không có kết quả cho “${data.corrected_from}”. `);
+    const exact = node('button', 'link-button', `Vẫn tìm chính xác “${data.corrected_from}”`); exact.type = 'button';
+    exact.addEventListener('click', () => { state.q = data.corrected_from; state.exact = '1'; state.page = 1; syncControls(); runSearch(); });
+    sub.append(exact); root.append(line, sub); root.hidden = false;
+  } else if (data.suggestion) {
+    const line = node('p', 'spelling-main', 'Có phải bạn muốn tìm: ');
+    const go = node('button', 'link-button suggestion-link'); go.type = 'button';
+    go.append(emphasised(data.suggestion, data.query));
+    go.addEventListener('click', () => startQuery(data.suggestion));
+    line.append(go, '?'); root.append(line); root.hidden = false;
+  }
 }
 function pageButton(label, page, current = false, disabled = false, cls = '') {
   const button = node('button', cls, label); button.type = 'button'; button.disabled = disabled;
@@ -156,7 +240,7 @@ async function runSearch(push = true, scroll = false) {
   document.title = `${state.q} · HUST Search`;
   $('#results-summary').textContent = 'Đang tìm kiếm…'; $('#results-context').textContent = '';
   $('#results').setAttribute('aria-busy', 'true'); $('#pagination').replaceChildren();
-  $('#export-menu').hidden = true; skeleton(); filterChips();
+  $('#export-menu').hidden = true; $('#spelling').hidden = true; skeleton(); filterChips();
   if (scroll) $('#search-form').scrollIntoView({block: 'start', behavior: 'instant'});
   try {
     const data = await api('/api/search?' + params(), signal);
@@ -164,15 +248,22 @@ async function runSearch(push = true, scroll = false) {
     if (data.total_hits && state.page > Math.min(data.pages, 1000)) {
       state.page = 1; syncControls(); await runSearch(push); return;
     }
-    $('#results-summary').textContent = `${number.format(data.total_hits)} kết quả cho “${data.query}”`;
-    $('#results-context').textContent = `Sắp xếp theo độ liên quan · ${number.format(data.elapsed_ms)} ms`;
+    shownQuery = data.query;
+    $('#results-summary').textContent = `${number.format(data.total_hits)} kết quả cho ${/["“”]/.test(data.query) ? data.query : `“${data.query}”`}`;
+    const phrases = data.phrases || [];
+    $('#results-context').textContent = (phrases.length ? `Tìm nguyên câu: ${phrases.map(p => `“${p}”`).join(', ')} · ` : '')
+      + `Sắp xếp theo độ liên quan · ${number.format(data.elapsed_ms)} ms`;
+    spelling(data);
     $('#results').replaceChildren(...data.results.map(resultCard));
     if (!data.results.length) {
       const filtered = state.domain || state.type !== 'all';
-      $('#results').append(stateCard('Chưa tìm thấy kết quả', 'Thử từ khóa ngắn hơn, bỏ bớt bộ lọc hoặc tìm những bài chứa ít nhất một từ.', filtered ? 'Bỏ bộ lọc website và tài liệu' : 'Tìm với ít nhất một từ', () => {
-        if (filtered) { state.domain = ''; state.type = 'all'; } else { state.mode = 'any'; }
-        state.page = 1; syncControls(); runSearch();
-      }));
+      const quoted = (data.phrases || []).length > 0;
+      const [action, apply] = filtered ? ['Bỏ bộ lọc website và tài liệu', () => { state.domain = ''; state.type = 'all'; }]
+        : quoted ? ['Bỏ dấu ngoặc kép, tìm tự do', () => { state.q = state.q.replace(/["“”]/g, ' ').replace(/\s+/g, ' ').trim(); }]
+        : ['Tìm với ít nhất một từ', () => { state.mode = 'any'; }];
+      $('#results').append(stateCard('Chưa tìm thấy kết quả',
+        quoted ? 'Không có trang nào chứa nguyên cụm từ này. Thử bỏ dấu ngoặc kép hoặc rút ngắn cụm từ.' : 'Thử từ khóa ngắn hơn, bỏ bớt bộ lọc hoặc tìm những bài chứa ít nhất một từ.',
+        action, () => { apply(); state.exact = ''; state.page = 1; syncControls(); runSearch(); }));
     }
     pagination(data);
     $('#export-menu').hidden = !data.total_hits;
@@ -217,8 +308,13 @@ async function openDocument(item) {
     details.append(node('span', '', [data.file_type?.toUpperCase(), dateText(data.published_at)].filter(Boolean).join(' · ')));
     const url = safeUrl(data.url);
     if (url) { const a = node('a', '', 'Mở trang gốc ↗'); a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; details.append(a); }
-    const content = node('div', 'document-content', data.content);
-    body.replaceChildren(heading, details, content, node('p', 'document-note', data.truncated ? 'Nội dung dài được rút gọn. Mở trang gốc để đọc đầy đủ.' : 'Đây là văn bản đã thu thập. Định dạng và nội dung mới nhất có tại trang gốc.'));
+    const parts = [heading, details];
+    if (data.desc) {
+      const intro = node('div', 'document-desc'); intro.append(node('strong', '', 'Nội dung giới thiệu (từ các trang liên kết tới): '), node('span', '', data.desc));
+      parts.push(intro);
+    }
+    parts.push(node('div', 'document-content', data.content || 'Trang này chưa được thu thập nội dung; chỉ có phần giới thiệu từ các trang khác.'));
+    body.replaceChildren(...parts, node('p', 'document-note', data.truncated ? 'Nội dung dài được rút gọn. Mở trang gốc để đọc đầy đủ.' : 'Đây là văn bản đã thu thập. Định dạng và nội dung mới nhất có tại trang gốc.'));
   } catch (error) {
     if (!signal.aborted) {
       const card = stateCard('Chưa tải được tài liệu', error.message, 'Thử lại', () => { dialog.close(); openDocument(item); });
@@ -228,7 +324,7 @@ async function openDocument(item) {
 }
 function startQuery(q) {
   $$('dialog[open]').forEach(d => d.close());
-  state.q = q.trim(); state.page = 1; syncControls(); runSearch();
+  state.q = q.trim(); state.page = 1; state.exact = ''; syncControls(); runSearch();
 }
 $('#search-form').addEventListener('submit', event => { event.preventDefault(); startQuery($('#query').value); });
 $$('[data-query]').forEach(button => button.addEventListener('click', () => startQuery(button.dataset.query)));

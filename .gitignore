@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 data/
 .tools/
+hust/
+extract-new/
 
 # Tai lieu giai thich noi bo, khong dua len Git.
 /local-reports/

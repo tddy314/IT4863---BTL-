@@ -77,6 +77,61 @@ class LuceneIntegrationTests(unittest.TestCase):
         self.assertIn('bổng', accented['results'][0]['snippet'])
         self.assertTrue((self.work / 'kết quả.csv').exists())
 
+    def test_anchor_text_field_and_inlink_boost(self):
+        rows = [
+            {'url': 'https://hust.edu.vn/p1', 'title': 'Trang một', 'content': 'Thông báo chung về lịch học kỳ một.'},
+            {'url': 'https://hust.edu.vn/p2', 'title': 'Trang hai', 'content': 'Thông báo chung về lịch học kỳ hai.'},
+        ]
+        anchors = [{'url': 'https://hust.edu.vn/p2', 'anchor_text': 'Cổng thông tin việc làm',
+                    'inlinks_editorial_pages': 12}]
+        source, links = self.work / 'anchor-docs.jsonl', self.work / 'anchors.jsonl'
+        source.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows), encoding='utf-8')
+        links.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in anchors), encoding='utf-8')
+        index = self.work / 'anchor-index'
+        report = self.call('index', '--input', source, '--anchors', links, '--index', index,
+                           '--output', self.work / 'anchor-output')
+        self.assertEqual(report['documents_with_anchor_text'], 1)
+        self.assertEqual(report['documents_with_editorial_inlinks'], 1)
+        query = lambda text: self.call('search', '--index', index, '--query', text,
+                                       '--output', self.work / 'anchor.json')
+        # Hypothesis 2: words only in the anchor text find the destination page.
+        found = query('việc làm')
+        self.assertEqual([r['url'] for r in found['results']], ['https://hust.edu.vn/p2'])
+        # Hypothesis 1: equal text, the page with in-links ranks first.
+        tied = query('lịch học')
+        self.assertEqual([r['url'] for r in tied['results']], ['https://hust.edu.vn/p2', 'https://hust.edu.vn/p1'])
+        self.assertEqual(tied['results'][0]['inlinks'], '12')
+        missing = self.call('index', '--input', source, '--anchors', self.work / 'none.jsonl', '--index',
+                            index, '--output', self.work / 'anchor-output', check=False)
+        self.assertNotEqual(missing.returncode, 0)
+
+    def test_extract_new_desc_and_blink(self):
+        rows = [
+            {'url': 'https://hust.edu.vn/q1', 'title': 'Trang một', 'content': 'Quy định đào tạo kỳ một.',
+             'desc': '', 'blink': []},
+            {'url': 'https://hust.edu.vn/q2', 'title': 'Trang hai', 'content': 'Quy định đào tạo kỳ hai.',
+             'desc': 'Sổ tay sinh viên',
+             'blink': [{'src': f'https://hust.edu.vn/s{i}', 'atext': 'Sổ tay sinh viên', 'etext': '', 'template': False}
+                       for i in range(3)] + [{'src': 'https://hust.edu.vn/m', 'atext': 'x', 'etext': '', 'template': True}]},
+            {'url': 'https://hust.edu.vn/chua-thu-thap', 'title': '', 'content': '', 'olinks': [],
+             'desc': 'Lịch thi cuối kỳ', 'blink': [{'src': 'https://hust.edu.vn/q1', 'atext': 'Lịch thi cuối kỳ'}]},
+        ]
+        source = self.work / 'extract-new.jsonl'
+        source.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows), encoding='utf-8')
+        index = self.work / 'extract-index'
+        report = self.call('index', '--input', source, '--index', index, '--output', self.work / 'extract-output')
+        self.assertEqual(report['indexed_documents'], 3)
+        self.assertEqual(report['documents_desc_only'], 1)
+        query = lambda text: self.call('search', '--index', index, '--query', text,
+                                       '--output', self.work / 'extract.json')
+        only_desc = query('lịch thi')['results']
+        self.assertEqual([r['url'] for r in only_desc], ['https://hust.edu.vn/chua-thu-thap'])
+        self.assertEqual(only_desc[0]['desc'], 'Lịch thi cuối kỳ')
+        self.assertIn('Lịch thi', only_desc[0]['snippet'])
+        ranked = query('quy định đào tạo')['results']
+        self.assertEqual([r['url'] for r in ranked], ['https://hust.edu.vn/q2', 'https://hust.edu.vn/q1'])
+        self.assertEqual(ranked[0]['inlinks'], '3')  # menu backlink not counted
+
     def test_domain_phrase_and_empty_results(self):
         result = self.search('"học bổng"', '--syntax', '--domain', 'sme.hust.edu.vn')
         self.assertEqual(result['total_hits'], 1)

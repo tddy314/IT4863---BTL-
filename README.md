@@ -3,8 +3,9 @@
 ## Ứng dụng hoàn chỉnh: HUST Search
 
 Giao diện tiếng Việt tối giản, dùng được trên máy tính và điện thoại. Có tìm kiếm
-có dấu/không dấu, tô từ khóa, lọc website và HTML/PDF/tài liệu khác, khớp tất cả từ,
-ít nhất một từ hoặc đúng cụm từ; phân trang, đọc văn bản trong cửa sổ xem trước,
+có dấu/không dấu, tìm nguyên câu bằng cú pháp `"..."`, gợi ý sửa lỗi chính tả
+("Có phải bạn muốn tìm…"), tô từ khóa, lọc website và HTML/PDF/tài liệu khác, khớp tất cả từ
+hoặc ít nhất một từ; phân trang, đọc văn bản trong cửa sổ xem trước,
 mở website gốc và tải kết quả JSON/CSV. Trạng thái URL được giữ khi tải lại/chia sẻ.
 
 **Chạy ngay với chỉ mục đã có:**
@@ -78,11 +79,24 @@ do đó lỗi xuất báo cáo không đồng nghĩa commit chỉ mục thất b
 
 Lập chỉ mục hai cặp trường: `title/content` theo token Unicode không dấu, và
 `title_words/content_words` theo từ VnCoreNLP nối bằng `_` rồi chuyển thường,
-gấp dấu. Cùng mô hình được dùng khi truy vấn. Điểm BM25 ưu tiên tiêu đề ×3;
+gấp dấu. Cùng mô hình được dùng khi truy vấn. Điểm BM25 ưu tiên tiêu đề ×3, văn bản liên kết ×2;
 các từ đã tách đóng góp thêm điểm ×0,4. Điều kiện khớp vẫn dựa trên trường
 token để truy vấn không dấu không mất kết quả khi mô hình tách từ khác nhau.
 Khớp cụm từ và cú pháp CLI dùng trường token để giữ thứ tự/cú pháp chính xác.
 Văn bản gốc có dấu vẫn được lưu để hiển thị.
+
+**Ưu tiên đúng dấu (schema 5).** Vì trường token gấp dấu, "hỏng", "hồng", "hoàng"
+đều thành `hong`. Chỉ mục có thêm `title_exact/anchor_exact/content_exact` (chỉ chuyển
+chữ thường, **giữ dấu**, không lưu). Việc lọc trang khớp vẫn dùng trường gấp dấu, nên không
+mất kết quả. Khi truy vấn có ít nhất một từ có dấu, các từ của truy vấn (và cụm `"..."`) được
+tìm thêm trên trường giữ dấu như một mệnh đề cộng điểm, trọng số ×4 (title ×3, desc ×2,
+content ×1 bên trong). Truy vấn không dấu giữ nguyên cách xếp hạng cũ. Ví dụ trên bộ
+`extract-new`: `hỏng hóc` trước đây xếp "ThS. Phạm Hồng Hạnh", "Hoàng Sĩ Hồng" lên đầu,
+nay đứng đầu là văn bản có cụm "hỏng hóc"; các truy vấn đã đúng như `học bổng`, `tuyển sinh`,
+`lịch thi` gần như không đổi. Trọng số ×4 chọn sau khi so ×1, ×2, ×4 trên khoảng 15 truy vấn,
+**CHỜ XÁC NHẬN**; đổi thử bằng `java -Dhust.accentBoost=2 ...`. Chỉ mục lớn hơn khoảng 44%
+(bộ extract-new, không tách từ: 60,8 MB → 87,5 MB). Cần lập chỉ mục lại; chỉ mục cũ vẫn chạy
+nhưng không có phần cộng điểm này.
 
 Với tài liệu dài, trường tách từ phụ chỉ dùng 100.000 ký tự đầu để cộng điểm;
 trường token vẫn lập chỉ mục **toàn bộ nội dung**, vì vậy vẫn tìm được từ khóa
@@ -97,13 +111,115 @@ Trường `segmentation` trong JSONL phản ánh bước crawler; có thể vẫ
 `not_applied` vì tách từ được thực hiện lúc lập chỉ mục. Xem `word_segmentation`
 trong `index_report.json` và các từ nối `_` trong `terms.csv` để kiểm tra bước này.
 
+### Tìm nguyên câu và gợi ý chính tả (mục 9/12)
+
+**Cú pháp `"..."` trong ô tìm kiếm.** Phần trong dấu ngoặc kép là truy vấn cụm từ
+(`PhraseQuery`: đúng thứ tự, các âm tiết liền nhau) trên tiêu đề, giới thiệu và nội dung;
+phần ngoài ngoặc vẫn là tìm tự do (BM25, tách từ VnCoreNLP). Nhận cả ngoặc kép "thông minh"
+`“…”`; thiếu dấu đóng thì cụm từ kéo đến cuối câu. Có dấu/không dấu đều khớp.
+
+| Ô tìm kiếm | Ý nghĩa |
+|---|---|
+| `đại học bách khoa` | Tự do: chứa đủ các từ, ở vị trí bất kỳ |
+| `"đại học bách khoa"` | Nguyên câu: bốn âm tiết liền nhau, đúng thứ tự |
+| `"học bổng" samsung` | Có nguyên cụm "học bổng" và có từ "samsung" |
+
+API cũ `mode=phrase` vẫn hoạt động (cả câu là một cụm từ); giao diện chuyển nó thành `"..."`.
+Kết quả trả thêm `phrases` (các cụm đã nhận). Đoạn trích ưu tiên vị trí xuất hiện nguyên cụm.
+
+**Gợi ý chính tả** (`lucene-search/src/SpellSuggester.java`, dùng `DirectSpellChecker`
+của Lucene trên từ vựng chỉ mục, không cần từ điển ngoài, không cần lập chỉ mục lại):
+
+1. Âm tiết hiếm (có trong dưới 3 tài liệu): thay bằng từ gần nhất, sai tối đa 2 ký tự
+   (Damerau-Levenshtein), cùng chữ cái đầu, phổ biến hơn; trong các ứng viên chọn từ cho
+   nhiều kết quả nhất khi đi cùng các từ còn lại. Ví dụ `tuyen sihn` → *tuyển sinh*.
+2. Sai dấu: âm tiết có thật nhưng cách bỏ dấu không xuất hiện trong kho, ví dụ
+   `hộc bổng` → *học bổng*.
+3. Sai theo ngữ cảnh: mọi âm tiết đều có thật nhưng hiếm khi đứng liền nhau (cụm xuất hiện
+   trong dưới 50 tài liệu; xét cả câu khi không có ngoặc kép, hoặc từng cụm `"..."`), thử thay
+   một âm tiết sai 1 ký tự sao cho cụm mới có trong ít nhất 3 tài liệu **và** nhiều gấp ít nhất
+   20 lần cụm gốc. Không yêu cầu cụm gốc bằng 0 vì chính dữ liệu thu thập có lỗi gõ: "sinh vên"
+   (3 trang) gấp dấu thành "sinh ven", nên `sinh ven` vẫn được gợi ý *sinh viên*. Ví dụ `trí tuệ nhân tạp` → *trí tuệ nhân tạo*,
+   `nghien cuu khao hoc` → *nghiên cứu khoa học*.
+4. Dấu của gợi ý được khôi phục từ cách viết ở các tài liệu khớp nhất (cùng âm tiết bên cạnh),
+   nếu không có thì lấy cách viết phổ biến nhất trong tiêu đề, giới thiệu và 5.000 ký tự đầu
+   nội dung (bảng này dựng một lần khi khởi động server).
+
+Với chỉ mục schema 5, kiểm tra sai dấu dùng trực tiếp trường giữ dấu (cách viết không có
+trong tài liệu nào thì coi là sai dấu).
+
+Gợi ý chỉ hiện khi nó cho nhiều kết quả hơn truy vấn gốc (sai dấu: khi có kết quả).
+Nếu truy vấn gốc không có kết quả, server tìm luôn theo gợi ý và trả `corrected_from`;
+giao diện ghi "Đang hiển thị kết quả cho … Vẫn tìm chính xác …" (gửi `exact=1` để tắt tự sửa).
+Các ngưỡng 3 tài liệu, 2 ký tự, 1 ký tự theo ngữ cảnh là giá trị khởi điểm,
+**CHỜ XÁC NHẬN** bằng bộ truy vấn sai chính tả thật. Giới hạn: lỗi gõ Telex chưa chuyển
+(`truongwf`), lỗi ghép/tách từ (`daihoc`) chưa xử lý.
+
+Bản cài đặt cũ cần tải thêm `lucene-suggest-9.12.3.jar`: chạy lại `python scripts/app.py setup`
+(chỉ tải các tệp còn thiếu).
+
+### Văn bản liên kết (anchor text) và liên kết đến
+
+Hai giả thuyết: (1) liên kết từ trang A tới trang B là một "phiếu bầu" cho B;
+(2) văn bản trong thẻ a mô tả trang B. Dữ liệu lấy từ `olinks` đã trích
+(`atext`, `dest`), không crawl lại:
+
+```powershell
+python -m hust_collect --data-dir data/hust anchors --input data/hust/documents.jsonl
+python scripts/lucene.py index --input data/hust/documents.jsonl --anchors data/hust/anchors.jsonl
+```
+
+`scripts/app.py index/refresh/prepare` tự chạy hai bước này. Xử lý trong `hust_collect/anchors.py`:
+
+- Chuẩn hóa đích bằng `canonical_url` (bỏ `#fragment`, `utm_*`), gộp http/https,
+  `www.`, dấu `/` cuối; ánh xạ URL chuyển hướng về URL được lập chỉ mục.
+  Bỏ liên kết tự trỏ và đích không có trong bộ dữ liệu.
+- Bỏ anchor rỗng, không có chữ, quá dài, là URL/email hoặc thuộc danh sách dừng
+  ("xem thêm", "chi tiết", "tại đây", "read more"...). Liên kết ảnh lấy `alt`/`title`
+  (áp dụng khi crawl/reprocess lại).
+- Liên kết menu/chân trang: cặp (site nguồn, đích) xuất hiện trên ≥10% số trang
+  của site (tối thiểu 5 trang, site ≥20 trang) được đánh dấu `template`, không tính
+  vào `inlinks_editorial_pages`.
+- Mỗi anchor lặp lại trong trường `anchor` một lần cho mỗi site trích dẫn (tối đa 5).
+
+Lucene: trường `anchor` (BM25, boost 2; title 3, content 1) và `anchor_words` khi
+có VnCoreNLP; `FeatureField` `inlinks` = số trang trích dẫn ngoài menu, cộng điểm
+bão hòa tối đa 1,5 (pivot 5). In-link chỉ sắp xếp lại, không tự làm trang khớp.
+Các trọng số là giá trị khởi điểm, chưa được hiệu chỉnh bằng bộ đánh giá.
+
+### Bộ dữ liệu extract-new: trường desc và blink
+
+Với mỗi liên kết đi ra a → b trong `olinks` (b thuộc `hust.edu.vn`, b ≠ a):
+
+1. Nếu b chưa có trong dữ liệu: thêm bản ghi mới cho b với `url`, `desc`, `blink`;
+   `title`, `content` để trống, `olinks` là mảng rỗng.
+2. Nếu b đã có: thêm liên kết ngược vào `b.blink` và bổ sung mô tả vào `b.desc`.
+
+```powershell
+python -m hust_collect --data-dir data/hust extract-new --input data/hust/all_extracted_results.json
+# -> data/hust/extract-new.json (mảng JSON, mỗi bản ghi một dòng; đuôi .jsonl thì ghi JSONL)
+python scripts/lucene.py index --input data/hust/extract-new.json
+```
+
+- `desc` (văn bản mô tả / nội dung giới thiệu): các mô tả khác nhau, nối bằng ` | `,
+  xếp theo số trang dẫn tới (ngoài menu) giảm dần, tối đa 100 mục. Mô tả của một liên
+  kết là `atext`; nếu `atext` vô nghĩa ("Xem thêm", ảnh không alt...) thì dùng `etext`
+  khi `etext` ≤ 300 ký tự. Tiền tố điều hướng như "Next post:" bị bỏ.
+- `blink`: mọi trang dẫn tới, mỗi phần tử `{src, atext, etext, template}`;
+  `template: true` là liên kết menu/chân trang.
+- Lucene: `desc` là trường thứ ba (Tiêu đề ×3, Giới thiệu ×2, Nội dung ×1), được lưu
+  và trả về trong API (`desc`), hiển thị "Giới thiệu" trên giao diện. Trang chỉ có
+  `desc` (chưa thu thập nội dung) vẫn tìm được. Điểm in-link = số `src` khác nhau
+  trong `blink` có `template: false`.
+- `scripts/app.py index/refresh/prepare` tự tạo `extract-new.jsonl` rồi lập chỉ mục từ đó.
+
 ### API cục bộ
 
 | Endpoint GET | Chức năng |
 |---|---|
 | `/api/health` | Kiểm tra dịch vụ và số tài liệu |
 | `/api/stats` | Số tài liệu, danh sách website, ngày lập chỉ mục |
-| `/api/search?q=học%20bổng` | Tìm kiếm; tùy chọn `domain`, `type=all/html/pdf/other`, `mode=all/any/phrase`, `page`, `size` |
+| `/api/search?q=học%20bổng` | Tìm kiếm; `q` hỗ trợ `"..."`; tùy chọn `domain`, `type=all/html/pdf/other`, `mode=all/any/phrase`, `page`, `size`, `exact=1` (không tự sửa chính tả). Trả thêm `phrases`, `suggestion`, `corrected_from` |
 | `/api/document?id=...` | Văn bản và thông tin nguồn của một tài liệu |
 | `/api/export?q=...&format=csv` | Xuất kết quả với cùng bộ lọc, `format=csv/json` |
 
@@ -210,7 +326,30 @@ Dữ liệu gốc và các URL khác vẫn được giữ trong SQLite/JSONL/ch�
 `total_hits` là số nhóm bài không lặp; `matched_documents` là số bản khớp trước khi
 gộp, `duplicates_hidden` là số bản đã ẩn. `duplicate_count` cho biết số bản khớp
 trong nhóm. Trang chủ dùng `unique_documents`; báo cáo chỉ mục có
-`unique_search_results` và `search_duplicates_grouped`. Cần xây lại chỉ mục cũ để
+`unique_search_results` và `search_duplicates_grouped`. Trang chỉ có giới thiệu (nội dung
+rỗng) dùng khóa nhóm theo URL, không bị gộp với nhau (trước đây ~10.000 trang như vậy của
+`extract-new` bị gộp nhầm thành một kết quả).
+
+**Chống trùng lặp khi lập chỉ mục** (`lucene-search/src/Dedup.java`, lượt đọc thứ nhất
+trước khi ghi chỉ mục):
+
+1. *URL khác nhau của cùng một trang*: khóa URL chuẩn hóa bỏ qua http/https, `www.`,
+   dấu `/` cuối, `index.php`/`index.html`, cổng mặc định, tham số `utm_*`/session và thứ tự
+   tham số. Mỗi khóa chỉ lập chỉ mục một bản: ưu tiên bản có nội dung, HTTPS, nội dung dài
+   hơn, URL ngắn hơn. Báo cáo: `url_variants_skipped` (extract-new: 90).
+2. *Bài gần giống*: hai trang **cùng tiêu đề** (sau chuẩn hóa) có độ tương đồng Jaccard trên
+   các cụm 3 âm tiết ≥ 0,9 (ước lượng bằng MinHash bottom-128, chính xác với văn bản ngắn)
+   được gán chung `duplicate_key`, nên khi tìm kiếm được gộp như bản sao ("Đã gộp N bản trùng").
+   Tiêu đề dùng chung cho hơn 5 trang (như "Trường Cơ khí" của 139 trang cán bộ, "export")
+   bị bỏ qua vì là tiêu đề chung của khuôn trang. Báo cáo: `near_duplicate_pairs`,
+   `near_duplicate_groups` (extract-new: 91 cặp, 72 nhóm; ví dụ cùng bài đăng ở hai chuyên mục,
+   trang cán bộ bản tiếng Anh/tiếng Việt). SimHash 64 bit đã được thử trước nhưng bỏ sót bài
+   ngắn (hai bản tin lệch 23 ký tự cách nhau 6 bit). Không gộp chỉ dựa trên nội dung giống vì
+   có các bài khác nhau thật ("Lịch thi lần 59/lần 62", lịch tuần khác nhau).
+3. *Nội dung y hệt*: như trước, gộp khi tìm kiếm theo nội dung chuẩn hóa.
+
+Không xóa dữ liệu: các bản gộp vẫn nằm trong chỉ mục/JSONL. Các ngưỡng 0,9 và 5 trang là
+giá trị khởi điểm, **CHỜ XÁC NHẬN**. Cần xây lại chỉ mục cũ để
 thêm khóa nhóm nội dung (schema 3).
 Tiêu đề có trọng số 3 và nội dung có trọng số 1; xếp hạng BM25. Truy vấn mặc định
 yêu cầu đủ các từ (AND); `--domain` lọc chính xác một hostname, không bao gồm các

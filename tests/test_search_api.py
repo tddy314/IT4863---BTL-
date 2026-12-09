@@ -45,6 +45,31 @@ class SearchApiTests(unittest.TestCase):
             {**rows[0], 'url': 'https://hust.edu.vn/khac-noi-dung',
              'content': 'Học bổng cho chương trình nghiên cứu khác, có điều kiện riêng.'},
         ]
+        rows += [
+            # Accent ranking: "hồng" and "hỏng" share the unaccented form "hong".
+            {'url': 'https://hust.edu.vn/hong-ha', 'title': 'Hồng Hà',
+             'content': 'Hoa hồng nở bên sông Hồng, vườn hồng Hồng Hà.'},
+            {'url': 'https://hust.edu.vn/thiet-bi', 'title': 'Thiết bị phòng thí nghiệm',
+             'content': 'Báo cáo thiết bị hỏng cần sửa chữa.'},
+            # Pages known only from links (empty content) must not be grouped as duplicates.
+            {'url': 'https://hust.edu.vn/chi-co-mo-ta-1', 'title': '', 'content': '', 'desc': 'Trang giới thiệu phòng đào tạo'},
+            {'url': 'https://hust.edu.vn/chi-co-mo-ta-2', 'title': '', 'content': '', 'desc': 'Trang giới thiệu phòng đào tạo'},
+        ]
+        notice = ('Nhà trường thông báo lịch nghỉ lễ Quốc khánh năm nay cho toàn thể cán bộ giảng viên '
+                  'và người lao động. Các đơn vị bố trí trực ban bảo vệ tài sản, kiểm tra phòng cháy chữa cháy, '
+                  'tắt thiết bị điện trước khi nghỉ và báo cáo tình hình về văn phòng trước ngày làm việc trở lại. '
+                  'Mọi thắc mắc xin liên hệ phòng hành chính tổng hợp để được giải đáp kịp thời.')
+        rows += [
+            # Same page under two URL variants: only the HTTPS one is indexed.
+            {'url': 'https://hust.edu.vn/tin-nghi-le/', 'title': 'Thông báo nghỉ lễ', 'content': notice},
+            {'url': 'http://hust.edu.vn/tin-nghi-le', 'title': 'Thông báo nghỉ lễ', 'content': notice + ' Bản cũ.'},
+            # Near-duplicate: same title, one sentence changed, different URL -> grouped in search.
+            {'url': 'https://hust.edu.vn/thong-bao/nghi-le-123', 'title': 'Thông báo nghỉ lễ',
+             'content': notice.replace('kịp thời', 'nhanh chóng')},
+        ]
+        # A typo inside the crawled data itself: "sinh vên" folds to "sinh ven".
+        rows.append({'url': 'https://hust.edu.vn/loi-go', 'title': 'Tuyên dương',
+                     'content': 'Tuyên dương những sinh vên ưu tú của năm.'})
         source.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows), encoding='utf-8')
         subprocess.run([sys.executable, 'scripts/lucene.py', 'index', '--input', str(source),
                         '--index', str(cls.work / 'index'), '--output', str(cls.work / 'out'),
@@ -119,6 +144,72 @@ class SearchApiTests(unittest.TestCase):
         self.assertEqual(self.get('/api/search', q='học nonsense', mode='any')['total_hits'], 17)
         self.assertEqual(self.get('/api/search', q='nonsense')['results'], [])
 
+    def test_quoted_phrase_syntax_in_search_box(self):
+        # 9/12: text inside "..." is an exact phrase; the rest is free text.
+        self.assertEqual(self.get('/api/search', q='"bổng học"')['total_hits'], 0)
+        exact = self.get('/api/search', q='"học bổng"')
+        self.assertEqual(exact['phrases'], ['học bổng'])
+        self.assertEqual(exact['total_hits'], self.get('/api/search', q='học bổng', mode='phrase')['total_hits'])
+        self.assertEqual(self.get('/api/search', q='"hoc bong"')['total_hits'], exact['total_hits'])
+        self.assertEqual(self.get('/api/search', q='“học bổng”')['phrases'], ['học bổng'])
+        self.assertEqual(self.get('/api/search', q='"học bổng')['total_hits'], exact['total_hits'])
+        mixed = self.get('/api/search', q='"học bổng" pdf')
+        self.assertEqual(mixed['total_hits'], 1)
+        self.assertEqual(mixed['phrases'], ['học bổng'])
+        self.assertEqual(self.get('/api/search', q='"bổng học" pdf')['total_hits'], 0)
+        with self.assertRaises(HTTPError) as caught:
+            self.get('/api/search', q='""')
+        self.assertEqual(caught.exception.code, 400)
+
+    def test_spelling_suggestions(self):
+        self.assertIsNone(self.get('/api/search', q='học bổng')['suggestion'])
+        # Unknown syllable: no result, so the correction is searched directly (accents restored).
+        fixed = self.get('/api/search', q='hoc bongg')
+        self.assertEqual(fixed['corrected_from'], 'hoc bongg')
+        self.assertEqual(fixed['query'], 'học bổng')
+        self.assertEqual(fixed['total_hits'], 17)
+        kept = self.get('/api/search', q='hoc bongg', exact='1')
+        self.assertEqual(kept['total_hits'], 0)
+        self.assertEqual(kept['suggestion'], 'học bổng')
+        # Known syllable with wrong accents: suggestion only, results are unchanged.
+        accent = self.get('/api/search', q='hộc bổng')
+        self.assertEqual(accent['suggestion'], 'học bổng')
+        self.assertEqual(accent['total_hits'], 17)
+        # Real-word error inside a phrase: every syllable exists but not in this order.
+        context = self.get('/api/search', q='"dành co sinh viên"')
+        self.assertEqual(context['corrected_from'], '"dành co sinh viên"')
+        self.assertEqual(context['query'], '"dành cho sinh viên"')
+        self.assertGreater(context['total_hits'], 0)
+        self.assertNotIn('suggestion', [k for k, v in self.get('/api/export', q='hộc bổng').items() if v])
+        # Real-word error that also occurs as a typo in the data ("sinh vên" ~ "sinh ven"):
+        # the alternative is far more frequent, so it is still suggested; results are kept.
+        rare = self.get('/api/search', q='sinh ven')
+        self.assertEqual(rare['total_hits'], 1)
+        self.assertEqual(rare['suggestion'], 'sinh viên')
+
+    def test_accented_query_prefers_same_accents(self):
+        def urls(q):
+            return [r['url'] for r in self.get('/api/search', q=q)['results']]
+        # Both pages match (accent-insensitive), but the page with the typed accents ranks first.
+        self.assertEqual(urls('hỏng'), ['https://hust.edu.vn/thiet-bi', 'https://hust.edu.vn/hong-ha'])
+        self.assertEqual(urls('hồng')[0], 'https://hust.edu.vn/hong-ha')
+        # Unaccented query: same matches, ranking without the accent clause.
+        self.assertEqual(set(urls('hong')), set(urls('hỏng')))
+        self.assertEqual(urls('hong')[0], 'https://hust.edu.vn/hong-ha')
+
+    def test_url_variants_and_near_duplicates(self):
+        result = self.get('/api/search', q='nghỉ lễ quốc khánh')
+        # http/https + trailing-slash variant indexed once; near-duplicate grouped with it.
+        self.assertEqual(result['matched_documents'], 2)
+        self.assertEqual(result['total_hits'], 1)
+        self.assertEqual(result['results'][0]['duplicate_count'], 2)
+        self.assertEqual(result['results'][0]['url'], 'https://hust.edu.vn/tin-nghi-le/')
+
+    def test_link_only_pages_are_not_grouped_together(self):
+        result = self.get('/api/search', q='giới thiệu phòng đào tạo')
+        self.assertEqual(result['total_hits'], 2)
+        self.assertEqual(result['duplicates_hidden'], 0)
+
     def test_document_export_and_untrusted_source_text(self):
         item = self.get('/api/search', q='học bổng', type='pdf')['results'][0]
         doc = self.get('/api/document', id=item['id'])
@@ -146,8 +237,8 @@ class SearchApiTests(unittest.TestCase):
         with urlopen(self.base + '/') as r:
             self.assertIn("default-src 'self'", r.headers['Content-Security-Policy'])
             self.assertIn('lang="vi"', r.read().decode('utf-8'))
-        self.assertEqual(self.get('/api/stats')['documents'], 19)
-        self.assertEqual(self.get('/api/stats')['unique_documents'], 17)
+        self.assertEqual(self.get('/api/stats')['documents'], 26)
+        self.assertEqual(self.get('/api/stats')['unique_documents'], 23)
 
     def test_z_live_rebuild_is_visible_without_restarting_server(self):
         source = self.work / 'documents.jsonl'
@@ -163,8 +254,8 @@ class SearchApiTests(unittest.TestCase):
             time.sleep(.1)
         else:
             self.fail('Server did not refresh its searcher after a new committed index')
-        self.assertEqual(self.get('/api/stats')['documents'], 20)
-        self.assertEqual(self.get('/api/stats')['unique_documents'], 18)
+        self.assertEqual(self.get('/api/stats')['documents'], 27)
+        self.assertEqual(self.get('/api/stats')['unique_documents'], 24)
 
 
 if __name__ == '__main__':

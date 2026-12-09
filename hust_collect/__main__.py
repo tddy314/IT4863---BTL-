@@ -508,6 +508,13 @@ def parser():
     e = subs.add_parser('export', help='Export current active documents for Lucene ingestion')
     e.add_argument('--output')
     subs.add_parser('stats', help='Show discovered hosts, frontier state and extracted document counts')
+    a = subs.add_parser('anchors', help='Collect anchor text and in-link counts per destination from extracted olinks')
+    a.add_argument('--input', help='documents.jsonl or sample JSON array (default: DATA_DIR/documents.jsonl)')
+    a.add_argument('--output', help='Output JSONL (default: DATA_DIR/anchors.jsonl)')
+    n = subs.add_parser('extract-new', help='Add desc (description text) and blink (backlinks) to records; '
+                        'add records for linked pages not yet extracted')
+    n.add_argument('--input', help='documents.jsonl or sample JSON array (default: DATA_DIR/documents.jsonl)')
+    n.add_argument('--output', help='.json array or .jsonl (default: DATA_DIR/extract-new.json)')
     return p
 
 
@@ -526,6 +533,23 @@ def main():
         if hasattr(args, name) and getattr(args, name) < 0:
             p.error(name + ' must be nonnegative')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    if args.command == 'extract-new':
+        from .enrich import write_extract_new
+        data = Path(args.data_dir)
+        source = Path(args.input) if args.input else data / 'documents.jsonl'
+        if not source.is_file():
+            p.error('extract-new: input not found: ' + str(source))
+        print(json.dumps(write_extract_new(source, args.output or data / 'extract-new.json'), ensure_ascii=False, indent=2))
+        return
+    if args.command == 'anchors':
+        # Offline: reads extracted records only; no crawl database is needed.
+        from .anchors import write_anchors
+        data = Path(args.data_dir)
+        source = Path(args.input) if args.input else data / 'documents.jsonl'
+        if not source.is_file():
+            p.error('anchors: input not found: ' + str(source))
+        print(json.dumps(write_anchors(source, args.output or data / 'anchors.jsonl'), ensure_ascii=False, indent=2))
+        return
     store = Store(args.data_dir)
     try:
         if args.command == 'discover':
