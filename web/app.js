@@ -1,0 +1,254 @@
+'use strict';
+const $ = (s, root = document) => root.querySelector(s);
+const $$ = (s, root = document) => [...root.querySelectorAll(s)];
+const number = new Intl.NumberFormat('vi-VN');
+const state = {q: '', domain: '', type: 'all', mode: 'all', page: 1};
+let searchController, documentController;
+
+function node(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+function fold(s) { return s.normalize('NFD').replace(/\p{M}/gu, '').replace(/đ/g, 'd').replace(/Đ/g, 'D').toLowerCase(); }
+function highlight(el, text) {
+  const tokens = [...new Set(fold(state.q).match(/[\p{L}\p{N}]+/gu) || [])];
+  const parts = text.split(/([\p{L}\p{N}\p{M}]+)/u);
+  for (const part of parts) el.append(tokens.includes(fold(part)) ? node('mark', '', part) : document.createTextNode(part));
+}
+function dateText(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return '';
+  return date.toLocaleDateString('vi-VN', {day: '2-digit', month: '2-digit', year: 'numeric'});
+}
+function safeUrl(value) {
+  try {
+    const u = new URL(value);
+    return ['http:', 'https:'].includes(u.protocol) && !u.username && !u.password &&
+      (u.hostname === 'hust.edu.vn' || u.hostname.endsWith('.hust.edu.vn')) ? u.href : null;
+  } catch { return null; }
+}
+async function api(path, signal) {
+  const r = await fetch(path, {signal});
+  const data = await r.json();
+  if (!r.ok) { const error = new Error(data.error || 'Chưa thể kết nối. Vui lòng thử lại.'); error.status = r.status; throw error; }
+  return data;
+}
+function params(extra = {}) {
+  return new URLSearchParams({...state, ...extra});
+}
+function syncControls() {
+  $('#query').value = state.q;
+  $('#domain').value = state.domain;
+  $('#mode').value = state.mode;
+  $$('input[name=type]').forEach(el => { el.checked = el.value === state.type; });
+}
+function fromUrl() {
+  const p = new URLSearchParams(location.search);
+  state.q = (p.get('q') || '').trim().slice(0, 300);
+  state.domain = p.get('domain') || '';
+  state.mode = ['all', 'any', 'phrase'].includes(p.get('mode')) ? p.get('mode') : 'all';
+  state.type = ['all', 'html', 'pdf', 'other'].includes(p.get('type')) ? p.get('type') : 'all';
+  state.page = Math.max(1, Math.min(1000, parseInt(p.get('page'), 10) || 1));
+  syncControls();
+}
+function saveUrl() {
+  const p = new URLSearchParams();
+  for (const [key, value] of Object.entries(state)) {
+    if (value && !(['type', 'mode'].includes(key) && value === 'all') && !(key === 'page' && value === 1)) p.set(key, value);
+  }
+  const url = '/' + (p.size ? '?' + p : '');
+  if (url !== location.pathname + location.search) history.pushState(null, '', url);
+}
+function showHome() {
+  searchController?.abort();
+  document.body.classList.remove('has-query');
+  $('#home').hidden = false;
+  $('#workspace').hidden = true;
+  document.title = 'HUST Search · Tìm kiếm tri thức Bách khoa';
+}
+function skeleton() {
+  const fragment = document.createDocumentFragment();
+  for (let i = 0; i < 4; i++) {
+    const row = node('div', 'skeleton');
+    row.setAttribute('aria-hidden', 'true');
+    for (let j = 0; j < 4; j++) row.append(node('span'));
+    fragment.append(row);
+  }
+  $('#results').replaceChildren(fragment);
+}
+function stateCard(title, message, action, callback, symbol = '⌕') {
+  const card = node('div', 'state-card');
+  card.append(node('div', 'state-symbol', symbol), node('h3', '', title), node('p', '', message));
+  if (action) {
+    const button = node('button', '', action);
+    button.type = 'button'; button.addEventListener('click', callback); card.append(button);
+  }
+  return card;
+}
+function filterChips() {
+  const root = $('#active-filters'); root.replaceChildren();
+  const items = [];
+  if (state.domain) items.push(['domain', state.domain, '']);
+  if (state.type !== 'all') items.push(['type', {html: 'Trang web', pdf: 'PDF', other: 'Tài liệu khác'}[state.type], 'all']);
+  if (state.mode !== 'all') items.push(['mode', state.mode === 'any' ? 'Ít nhất một từ' : 'Đúng cụm từ', 'all']);
+  for (const [key, label, fallback] of items) {
+    const chip = node('button', 'filter-chip', label);
+    chip.type = 'button'; chip.setAttribute('aria-label', `Bỏ bộ lọc ${label}`);
+    chip.append(node('span', '', '×'));
+    chip.addEventListener('click', () => { state[key] = fallback; state.page = 1; syncControls(); runSearch(); });
+    root.append(chip);
+  }
+}
+function resultCard(item) {
+  const row = node('article', 'result');
+  const meta = node('div', 'result-meta');
+  const initial = item.domain === 'hust.edu.vn' ? 'H' : item.domain.split('.')[0].slice(0, 2).toUpperCase();
+  meta.append(node('span', 'site-icon', initial), node('span', 'source-name', item.domain));
+  const date = dateText(item.published_at);
+  if (date) meta.append(node('span', '', '·'), node('span', '', date));
+  if (item.file_type && item.file_type !== 'html') meta.append(node('span', 'tiny-badge', item.file_type.toUpperCase()));
+  if (item.duplicate_count > 1) meta.append(node('span', 'duplicate-note', `Đã gộp ${number.format(item.duplicate_count)} bản trùng`));
+  const heading = node('h3');
+  const title = node('button', 'result-title'); title.type = 'button';
+  const text = node('span'); highlight(text, item.title || 'Tài liệu không có tiêu đề'); title.append(text);
+  title.addEventListener('click', () => openDocument(item)); heading.append(title);
+  const snippet = node('p', 'result-snippet'); highlight(snippet, item.snippet || '');
+  const bottom = node('div', 'result-bottom');
+  const preview = node('button', '', 'Đọc nội dung'); preview.type = 'button';
+  preview.addEventListener('click', () => openDocument(item)); bottom.append(preview);
+  const url = safeUrl(item.url);
+  if (url) { const a = node('a', '', 'Mở trang gốc ↗'); a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; bottom.append(a); }
+  row.append(meta, heading, snippet, bottom); return row;
+}
+function pageButton(label, page, current = false, disabled = false, cls = '') {
+  const button = node('button', cls, label); button.type = 'button'; button.disabled = disabled;
+  button.setAttribute('aria-label', current ? `Trang ${page}, trang hiện tại` : `Đến trang ${page}`);
+  if (current) button.setAttribute('aria-current', 'page');
+  button.addEventListener('click', () => { state.page = page; runSearch(true, true); });
+  return button;
+}
+function pagination(data) {
+  const root = $('#pagination'); root.replaceChildren();
+  if (!data.total_hits) return;
+  const maxPage = Math.min(data.pages, 1000);
+  root.append(node('span', '', `Hiển thị ${number.format((data.page - 1) * data.size + 1)}–${number.format(Math.min(data.page * data.size, data.total_hits))} / ${number.format(data.total_hits)}`));
+  if (maxPage < 2) return;
+  const buttons = node('div', 'page-buttons');
+  buttons.append(pageButton('←', state.page - 1, false, state.page === 1, 'page-prev'));
+  const visible = [...new Set([1, maxPage, state.page - 1, state.page, state.page + 1])].filter(p => p >= 1 && p <= maxPage).sort((a, b) => a - b);
+  let previous = 0;
+  for (const p of visible) {
+    if (previous && p - previous > 1) buttons.append(node('span', 'page-gap', '…'));
+    buttons.append(pageButton(String(p), p, p === state.page)); previous = p;
+  }
+  buttons.append(pageButton('→', state.page + 1, false, state.page === maxPage, 'page-next'));
+  root.append(buttons);
+}
+async function runSearch(push = true, scroll = false) {
+  if (!state.q) { if (push) saveUrl(); showHome(); return; }
+  if (push) saveUrl();
+  searchController?.abort(); searchController = new AbortController();
+  const {signal} = searchController;
+  document.body.classList.add('has-query'); $('#home').hidden = true; $('#workspace').hidden = false;
+  document.title = `${state.q} · HUST Search`;
+  $('#results-summary').textContent = 'Đang tìm kiếm…'; $('#results-context').textContent = '';
+  $('#results').setAttribute('aria-busy', 'true'); $('#pagination').replaceChildren();
+  $('#export-menu').hidden = true; skeleton(); filterChips();
+  if (scroll) $('#search-form').scrollIntoView({block: 'start', behavior: 'instant'});
+  try {
+    const data = await api('/api/search?' + params(), signal);
+    if (signal.aborted) return;
+    if (data.total_hits && state.page > Math.min(data.pages, 1000)) {
+      state.page = 1; syncControls(); await runSearch(push); return;
+    }
+    $('#results-summary').textContent = `${number.format(data.total_hits)} kết quả cho “${data.query}”`;
+    $('#results-context').textContent = `Sắp xếp theo độ liên quan · ${number.format(data.elapsed_ms)} ms`;
+    $('#results').replaceChildren(...data.results.map(resultCard));
+    if (!data.results.length) {
+      const filtered = state.domain || state.type !== 'all';
+      $('#results').append(stateCard('Chưa tìm thấy kết quả', 'Thử từ khóa ngắn hơn, bỏ bớt bộ lọc hoặc tìm những bài chứa ít nhất một từ.', filtered ? 'Bỏ bộ lọc website và tài liệu' : 'Tìm với ít nhất một từ', () => {
+        if (filtered) { state.domain = ''; state.type = 'all'; } else { state.mode = 'any'; }
+        state.page = 1; syncControls(); runSearch();
+      }));
+    }
+    pagination(data);
+    $('#export-menu').hidden = !data.total_hits;
+    $('#export-csv').href = '/api/export?' + params({format: 'csv'});
+    $('#export-json').href = '/api/export?' + params({format: 'json'});
+  } catch (error) {
+    if (signal.aborted) return;
+    $('#results-summary').textContent = 'Chưa thể tải kết quả';
+    $('#results').replaceChildren(stateCard(error.status === 400 ? 'Kiểm tra lại điều kiện tìm kiếm' : 'Kết nối bị gián đoạn', error.message, 'Thử lại', () => runSearch(false), '↻'));
+    $('#announcer').textContent = error.message;
+  } finally { if (!signal.aborted) $('#results').setAttribute('aria-busy', 'false'); }
+}
+async function loadStats() {
+  try {
+    const data = await api('/api/stats');
+    $('#document-count').textContent = number.format(data.unique_documents ?? data.documents);
+    $('#domain-count').textContent = number.format(data.domains.length);
+    const date = dateText(data.indexed_at);
+    $('#home-status').textContent = `Dữ liệu đã lập chỉ mục${date ? ' ngày ' + date : ''}. Nội dung mới nhất luôn có tại website gốc.`;
+    $('#home-status').classList.remove('error');
+    const select = $('#domain'); select.replaceChildren(new Option('Tất cả website', ''));
+    for (const d of data.domains) select.append(new Option(`${d.host} (${number.format(d.count)})`, d.host));
+    if (state.domain && !data.domains.some(d => d.host === state.domain)) select.append(new Option(state.domain, state.domain));
+    select.value = state.domain;
+  } catch (error) {
+    const root = $('#home-status'); root.classList.add('error');
+    root.textContent = 'Chưa kết nối được kho dữ liệu. ';
+    const retry = node('button', '', 'Thử lại'); retry.type = 'button'; retry.addEventListener('click', loadStats); root.append(retry);
+  }
+}
+async function openDocument(item) {
+  const dialog = $('#document-dialog'), body = $('#document-body');
+  documentController?.abort(); documentController = new AbortController(); const {signal} = documentController;
+  $('#document-source').textContent = item.domain;
+  body.replaceChildren(node('h2', '', item.title || 'Tài liệu')); $('h2', body).id = 'document-title';
+  body.append(node('p', 'document-note', 'Đang tải nội dung…')); dialog.showModal();
+  try {
+    const data = await api('/api/document?id=' + encodeURIComponent(item.id), signal);
+    if (signal.aborted) return;
+    const heading = node('h2', '', data.title || 'Tài liệu'); heading.id = 'document-title';
+    const details = node('div', 'document-details');
+    details.append(node('span', '', [data.file_type?.toUpperCase(), dateText(data.published_at)].filter(Boolean).join(' · ')));
+    const url = safeUrl(data.url);
+    if (url) { const a = node('a', '', 'Mở trang gốc ↗'); a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; details.append(a); }
+    const content = node('div', 'document-content', data.content);
+    body.replaceChildren(heading, details, content, node('p', 'document-note', data.truncated ? 'Nội dung dài được rút gọn. Mở trang gốc để đọc đầy đủ.' : 'Đây là văn bản đã thu thập. Định dạng và nội dung mới nhất có tại trang gốc.'));
+  } catch (error) {
+    if (!signal.aborted) {
+      const card = stateCard('Chưa tải được tài liệu', error.message, 'Thử lại', () => { dialog.close(); openDocument(item); });
+      $('h3', card).id = 'document-title'; body.replaceChildren(card);
+    }
+  }
+}
+function startQuery(q) {
+  $$('dialog[open]').forEach(d => d.close());
+  state.q = q.trim(); state.page = 1; syncControls(); runSearch();
+}
+$('#search-form').addEventListener('submit', event => { event.preventDefault(); startQuery($('#query').value); });
+$$('[data-query]').forEach(button => button.addEventListener('click', () => startQuery(button.dataset.query)));
+$('#domain').addEventListener('change', event => { state.domain = event.target.value; state.page = 1; runSearch(); });
+$('#mode').addEventListener('change', event => { state.mode = event.target.value; state.page = 1; runSearch(); });
+$$('input[name=type]').forEach(input => input.addEventListener('change', () => { state.type = input.value; state.page = 1; runSearch(); }));
+$('#reset-filters').addEventListener('click', () => { state.domain = ''; state.type = state.mode = 'all'; state.page = 1; syncControls(); runSearch(); });
+$('#help-open').addEventListener('click', () => $('#help-dialog').showModal());
+$$('[data-close]').forEach(button => button.addEventListener('click', () => button.closest('dialog').close()));
+$$('dialog').forEach(dialog => dialog.addEventListener('click', event => {
+  const r = dialog.getBoundingClientRect();
+  if (event.target === dialog && (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom)) dialog.close();
+}));
+$('#document-dialog').addEventListener('close', () => documentController?.abort());
+document.addEventListener('click', event => { if (!event.target.closest('#export-menu')) $('#export-menu').open = false; });
+document.addEventListener('keydown', event => {
+  if (event.key === '/' && !event.ctrlKey && !event.metaKey && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) && !document.querySelector('dialog[open]')) {
+    event.preventDefault(); $('#query').focus();
+  }
+});
+window.addEventListener('popstate', () => { fromUrl(); state.q ? runSearch(false) : showHome(); });
+fromUrl(); loadStats();
+if (state.q) runSearch(false); else showHome();

@@ -496,6 +496,7 @@ def parser():
     c.add_argument('--revisit-hours', type=float, default=24)
     c.add_argument('--user-agent', default=USER_AGENT)
     r = subs.add_parser('reprocess', help='Re-extract saved downloads without recrawling')
+    r.add_argument('--documents-only', action='store_true', help='Only re-extract attachments (PDF/Office/TXT); leave HTML records unchanged')
     r.set_defaults(max_bytes=20 * 1024 * 1024, max_urls=50000, max_domains=30, max_depth=6,
                    user_agent=USER_AGENT)
     for sub in (c, r):
@@ -549,7 +550,10 @@ def main():
         elif args.command == 'reprocess':
             crawler = Crawler(store, args)
             counts = Counter()
+            processed = 0
             for row in store.db.execute("SELECT * FROM urls WHERE raw_path IS NOT NULL AND state != 'missing'").fetchall():
+                if args.documents_only and not is_document(row['final_url'] or row['url'], row['mime'] or ''):
+                    continue
                 try:
                     result = crawler.process(row, (store.directory / row['raw_path']).read_bytes(),
                                              row['mime'] or '', row['final_url'] or row['url'], row['encoding'])
@@ -559,6 +563,9 @@ def main():
                     store.update(row['url'], state='parse_error', error=str(exc)[:1000])
                     counts['parse_error'] += 1
                 store.db.commit()
+                processed += 1
+                if processed % 25 == 0:
+                    LOG.info('Reprocessed %d downloads: %s', processed, dict(counts))
             print(json.dumps(dict(counts), ensure_ascii=False))
             print(json.dumps(export_data(store), ensure_ascii=False))
         elif args.command == 'export':

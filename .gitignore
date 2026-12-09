@@ -2,3 +2,7 @@
 __pycache__/
 *.pyc
 data/
+.tools/
+
+# Tai lieu giai thich noi bo, khong dua len Git.
+/local-reports/

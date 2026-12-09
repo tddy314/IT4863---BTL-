@@ -184,7 +184,8 @@ def extract_document(body: bytes, url: str, mime: str, tika_url: str | None, tim
     if tika_url:
         import requests
         response = requests.put(tika_url.rstrip('/') + '/rmeta/text', data=body,
-                                headers={'Accept': 'application/json', 'Content-Type': mime or 'application/octet-stream'},
+                                headers={'Accept': 'application/json', 'Content-Type': mime or 'application/octet-stream',
+                                         'X-Tika-PDFOcrStrategy': 'no_ocr'},
                                 timeout=timeout)
         response.raise_for_status()
         rows = response.json()

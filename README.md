@@ -1,5 +1,227 @@
 # Thu thập bài viết và tài liệu HUST
 
+## Ứng dụng hoàn chỉnh: HUST Search
+
+Giao diện tiếng Việt tối giản, dùng được trên máy tính và điện thoại. Có tìm kiếm
+có dấu/không dấu, tô từ khóa, lọc website và HTML/PDF/tài liệu khác, khớp tất cả từ,
+ít nhất một từ hoặc đúng cụm từ; phân trang, đọc văn bản trong cửa sổ xem trước,
+mở website gốc và tải kết quả JSON/CSV. Trạng thái URL được giữ khi tải lại/chia sẻ.
+
+**Chạy ngay với chỉ mục đã có:**
+
+```powershell
+python scripts/app.py serve
+# Mở http://127.0.0.1:8080
+# Hoặc: .\start.ps1
+```
+
+Máy cần Python 3.10+ và JDK 17+ cho toàn bộ luồng (khuyến nghị JDK 21).
+Ứng dụng phục vụ frontend và API cùng địa chỉ, không cần Node/npm để sử dụng.
+Chỉ lắng nghe trên máy cục bộ; Ctrl+C để dừng.
+
+**Thiết lập lần đầu hoặc trên máy mới:**
+
+```powershell
+python -m pip install -r requirements.txt
+python scripts/app.py setup
+# Tải JAR Lucene, VnCoreNLP 1.2 + mô hình wseg, Tika standalone 3.4.0.
+# Chỉ setup cần Internet; các thư viện/mô hình nằm trong .tools/ (bỏ qua Git).
+
+# Nếu đã có data/hust/crawl.sqlite3 và các tệp raw:
+python scripts/app.py prepare
+# Tự khởi động Tika cục bộ, trích xuất lại PDF/Office/TXT, xuất snapshot,
+# tạo lại chỉ mục với VnCoreNLP. Không tải lại Web, không sửa HTML đã trích xuất.
+
+# Nếu chỉ có documents.jsonl, tạo chỉ mục trực tiếp:
+python scripts/app.py index
+
+python scripts/app.py serve
+```
+
+Nếu chưa có dữ liệu, chạy crawler ở các mục bên dưới trước khi `prepare/index`.
+`setup` kiểm tra checksum Maven và Git blob của các tệp VnCoreNLP tại commit cố định.
+`prepare` cần các bản tải gốc, `index` chỉ cần JSONL. Không cần cài Python wrapper
+VnCoreNLP: tách từ cho chỉ mục và truy vấn chạy ngay trong Java.
+
+### Luồng xử lý và cập nhật
+
+```text
+Seed / miền con → crawler → SQLite + raw → Tika / lxml
+    → documents.jsonl → VnCoreNLP + chuẩn hóa → Lucene → API → giao diện
+```
+
+```powershell
+# Thu thập URL mới, kiểm tra URL đến hạn, trích xuất bằng Tika, tạo lại chỉ mục.
+python scripts/app.py refresh --max-pages 300 --per-domain 20 --max-domains 150
+
+# Chạy lặp lại mỗi 24 giờ; giữ tiến trình này chạy trong một terminal riêng.
+python scripts/app.py watch --interval-hours 24
+
+# Có thể dùng bộ dữ liệu/cổng riêng:
+python scripts/app.py serve --data-dir data/hust --port 8081
+```
+
+`watch` chạy lượt đầu ngay khi khởi động, chờ sau khi lượt đó kết thúc, rồi lặp lại;
+không chạy chồng hai lượt. Khi tắt tiến trình/máy thì lịch dừng; đây không phải
+một tác vụ tự khởi động cùng Windows. Có thể cấu hình Windows Task Scheduler để
+gọi `python scripts/app.py refresh`, với **Start in** là thư mục gốc dự án.
+Các lệnh ghi dữ liệu của `app.py` dùng khóa theo thư mục để tránh hai pipeline
+chạy đồng thời. Không chạy crawler độc lập ghi cùng bộ dữ liệu khi đang refresh.
+
+Server giữ searcher Lucene dùng chung giữa các yêu cầu, không khởi chạy JVM mỗi
+lần tìm kiếm. Nó kiểm tra commit mới tối đa mỗi 3 giây khi có yêu cầu; trang chủ
+cập nhật thống kê khi tải lại. Chỉ mục cũ vẫn được phục vụ trong lúc xây lại;
+nếu xây lỗi trước commit thì giữ commit cũ. Tệp JSON/CSV báo cáo xuất sau commit,
+do đó lỗi xuất báo cáo không đồng nghĩa commit chỉ mục thất bại.
+
+### Tiếng Việt và xếp hạng
+
+Lập chỉ mục hai cặp trường: `title/content` theo token Unicode không dấu, và
+`title_words/content_words` theo từ VnCoreNLP nối bằng `_` rồi chuyển thường,
+gấp dấu. Cùng mô hình được dùng khi truy vấn. Điểm BM25 ưu tiên tiêu đề ×3;
+các từ đã tách đóng góp thêm điểm ×0,4. Điều kiện khớp vẫn dựa trên trường
+token để truy vấn không dấu không mất kết quả khi mô hình tách từ khác nhau.
+Khớp cụm từ và cú pháp CLI dùng trường token để giữ thứ tự/cú pháp chính xác.
+Văn bản gốc có dấu vẫn được lưu để hiển thị.
+
+Với tài liệu dài, trường tách từ phụ chỉ dùng 100.000 ký tự đầu để cộng điểm;
+trường token vẫn lập chỉ mục **toàn bộ nội dung**, vì vậy vẫn tìm được từ khóa
+ở cuối tài liệu. Giới hạn/số tài liệu bị giới hạn được ghi trong báo cáo chỉ mục.
+Kết quả tách từ được cache theo hash văn bản trong `search-output/nlp-cache/` để
+tái sử dụng giữa những lần xây chỉ mục; không cần tách từ lại nội dung không đổi.
+
+`scripts/app.py index` mặc định yêu cầu mô hình VnCoreNLP; nếu thiếu sẽ báo lỗi.
+CLI cũ `scripts/lucene.py index` dùng `--segmentation auto` (có mô hình thì dùng).
+Muốn chủ động xây chỉ mục chỉ theo token: `python scripts/app.py index --segmentation none`.
+Trường `segmentation` trong JSONL phản ánh bước crawler; có thể vẫn là
+`not_applied` vì tách từ được thực hiện lúc lập chỉ mục. Xem `word_segmentation`
+trong `index_report.json` và các từ nối `_` trong `terms.csv` để kiểm tra bước này.
+
+### API cục bộ
+
+| Endpoint GET | Chức năng |
+|---|---|
+| `/api/health` | Kiểm tra dịch vụ và số tài liệu |
+| `/api/stats` | Số tài liệu, danh sách website, ngày lập chỉ mục |
+| `/api/search?q=học%20bổng` | Tìm kiếm; tùy chọn `domain`, `type=all/html/pdf/other`, `mode=all/any/phrase`, `page`, `size` |
+| `/api/document?id=...` | Văn bản và thông tin nguồn của một tài liệu |
+| `/api/export?q=...&format=csv` | Xuất kết quả với cùng bộ lọc, `format=csv/json` |
+
+Truy vấn tối đa 300 ký tự; trang 1–1.000, mỗi trang 1–50 kết quả. Xuất tối đa
+1.000 kết quả đầu tiên, JSON báo `export_truncated` nếu còn nữa; giao diện ghi rõ
+giới hạn. Nội dung xem trước tối đa 200.000 ký tự; có thông báo khi rút gọn.
+Website nguồn được kiểm tra phạm vi HUST, nội dung được hiển thị như văn bản,
+không thực thi HTML/script thu thập được. Các trường CSV có dấu mở đầu công thức
+được escape để mở bằng Excel. Server không cung cấp API điều khiển crawl hay ghi tệp.
+
+### Kiểm thử sản phẩm
+
+```powershell
+python -m unittest discover -s tests -v
+# Gồm crawler, Lucene thực và API HTTP cục bộ.
+
+# Tùy chọn cho người phát triển; cần Node/npm và Microsoft Edge:
+npm install --prefix .tools/ui --no-audit --no-fund playwright @axe-core/playwright
+# Khởi động ứng dụng trước khi chạy:
+node tests/web.smoke.cjs
+```
+
+Kiểm thử trình duyệt kiểm tra máy tính/điện thoại, tìm kiếm, xem trước, phân trang,
+lọc PDF, xuất dữ liệu, tải lại URL, trạng thái rỗng/lỗi/thử lại và axe WCAG AA.
+Ảnh chụp và báo cáo được lưu trong `data/ui-check/`, không đưa lên Git.
+Tài liệu giải thích LaTeX/PDF riêng nằm trong `local-reports/`, cũng được bỏ qua Git.
+
+### Giới hạn còn lại
+
+Không cam kết thu thập toàn bộ HUST. Trang cần JavaScript/đăng nhập không được
+render. Tika xử lý tệp có văn bản; OCR cho PDF scan chưa được cấu hình. Chưa có
+bộ nhãn độ liên quan để đo Precision/Recall/MAP. Ứng dụng hiện dành cho chạy và
+trình diễn cục bộ; chưa triển khai hosting công khai.
+
+Nguồn tích hợp: [VnCoreNLP](https://github.com/vncorenlp/VnCoreNLP),
+[Apache Tika](https://tika.apache.org/), [Apache Lucene](https://lucene.apache.org/).
+VnCoreNLP: Thanh Vu và cộng sự, *VnCoreNLP: A Vietnamese Natural Language Processing
+Toolkit*, NAACL 2018; Dat Quoc Nguyen và cộng sự, *A Fast and Accurate Vietnamese
+Word Segmenter*, LREC 2018. Giấy phép mô hình/thư viện nằm trong `.tools/vncorenlp/LICENSE.md`.
+
+## Tạo chỉ mục Lucene và xuất kết quả tìm kiếm
+
+Công cụ Java dùng Apache Lucene 9.12.3; Python chỉ đảm nhiệm tải thư viện,
+biên dịch và gọi CLI. Cần JDK 11 trở lên. Công cụ tự tìm `JAVA_HOME`, `javac`
+trong PATH, JDK của Android Studio hoặc các JDK trong `~/.jdks`.
+Chạy các lệnh từ thư mục gốc dự án; đường dẫn tương đối được tính từ đây.
+
+```powershell
+# Chỉ lần đầu cần mạng. JAR được lưu tại .tools/lucene, kiểm tra checksum từ Maven Central.
+python scripts/lucene.py setup
+
+# Tạo lại chỉ mục từ dữ liệu đã extract, không chạy crawler.
+python scripts/lucene.py index --input data/hust/documents.jsonl
+
+# Tìm kiếm và xuất đồng thời JSON + CSV UTF-8 (mở được bằng Excel).
+python scripts/lucene.py search --query "học bổng" --top 10 --output data/hust/search-output/hoc-bong.json
+python scripts/lucene.py search --query "tuyen sinh" --domain hust.edu.vn --output data/hust/search-output/tuyen-sinh.json
+
+# Cú pháp Lucene (AND/OR/NOT, cụm từ trong dấu ngoặc kép...).
+python scripts/lucene.py search --query '"trí tuệ nhân tạo"' --syntax --top 10
+
+# Xem thống kê chỉ mục đang dùng.
+python scripts/lucene.py stats
+
+# Chạy ba truy vấn minh họa trong lucene-search/demo_queries.json và xuất kết quả.
+python scripts/export_search_examples.py
+
+# Kiểm thử tích hợp, không truy cập mạng sau setup.
+python -m unittest discover -s tests -p test_lucene.py -v
+```
+
+`index` cũng đọc được mảng JSON mẫu:
+
+```powershell
+python scripts/lucene.py index --input data/hust/all_extracted_results.json
+```
+
+Mặc định chỉ mục ở `data/hust/lucene-index/`; đổi bằng `--index DUONG_DAN`.
+Lệnh `index` xây dựng lại toàn bộ chỉ mục và chỉ commit khi đọc thành công đầu vào.
+Nếu đầu vào lỗi trước commit, commit cũ vẫn được giữ. Chạy lại `index` sau khi
+crawl để đồng bộ thêm/sửa/xóa; phiên bản này chưa thực hiện cập nhật từng tài liệu.
+Không chạy hai lệnh `index` cùng ghi một thư mục.
+
+Các file xuất mặc định trong `data/hust/search-output/`:
+
+- `index_report.json`: số bản ghi đầu vào, số tài liệu lập chỉ mục, số URL chuyển
+  hướng trùng bị gộp, số nội dung trùng còn giữ, số miền, số từ và dung lượng chỉ mục.
+- `indexed_documents.jsonl`: danh sách ID, URL, tiêu đề, miền và ngày đăng của các
+  tài liệu trong chỉ mục; không lặp lại toàn bộ nội dung.
+- `terms.csv`: từ vựng cho `title`, `content` và các trường `*_words` khi dùng VnCoreNLP, kèm document frequency
+  (số tài liệu chứa từ) và total term frequency (tổng số lần xuất hiện).
+- `TEN_TRUY_VAN.json` và `.csv`: thứ hạng, điểm BM25, tiêu đề, URL, miền, ngày đăng
+  và đoạn trích liên quan của mỗi kết quả. `total_hits` đếm chính xác số tài liệu khớp;
+  `--top` chỉ giới hạn số kết quả được xuất, từ 1 đến 1.000.
+
+Lập chỉ mục theo URL cuối sau chuyển hướng, bỏ URL ngoài HUST và nội dung rỗng.
+Giữ các bản cùng nội dung nhưng khác URL, đồng thời thống kê chúng trong báo cáo.
+Khi tìm kiếm, các bản có cùng nội dung sau chuẩn hóa NFC, chữ thường, khoảng trắng
+và dấu câu được gộp thành một kết quả. Số và dấu tiếng Việt được giữ để phân biệt
+nội dung; không gộp chỉ dựa trên tiêu đề. Áp dụng bộ lọc website/loại tệp trước,
+sau đó gộp bản sao, rồi mới đếm, phân trang và xuất JSON/CSV. Bản đại diện có điểm
+liên quan cao nhất; nếu bằng điểm thì ưu tiên URL bài thường, HTTPS và ít tham số.
+Dữ liệu gốc và các URL khác vẫn được giữ trong SQLite/JSONL/chỉ mục.
+`total_hits` là số nhóm bài không lặp; `matched_documents` là số bản khớp trước khi
+gộp, `duplicates_hidden` là số bản đã ẩn. `duplicate_count` cho biết số bản khớp
+trong nhóm. Trang chủ dùng `unique_documents`; báo cáo chỉ mục có
+`unique_search_results` và `search_duplicates_grouped`. Cần xây lại chỉ mục cũ để
+thêm khóa nhóm nội dung (schema 3).
+Tiêu đề có trọng số 3 và nội dung có trọng số 1; xếp hạng BM25. Truy vấn mặc định
+yêu cầu đủ các từ (AND); `--domain` lọc chính xác một hostname, không bao gồm các
+miền con của hostname đó.
+
+Văn bản và truy vấn được chuẩn hóa NFC, tách token Unicode, chuyển chữ thường và
+gấp dấu (ví dụ `Đại học` và `dai hoc` cùng khớp). Khi cài mô hình qua `app.py setup`,
+chỉ mục mới có thêm trường tách từ VnCoreNLP như mô tả ở trên. Không tự loại từ dừng.
+Nội dung gốc được giữ nguyên để hiển thị kết quả có dấu. Kết quả kiểm thử và truy
+vấn minh họa chỉ kiểm tra chức năng; chưa phải bộ đánh giá độ liên quan Precision/Recall.
+
 Công cụ Python khám phá các hostname thuộc `hust.edu.vn`, đi theo liên kết,
 đọc sitemap/RSS, bóc tách nội dung và xuất JSONL để đưa vào Lucene.
 Chạy từ thư mục gốc của dự án, Python 3.10 trở lên.
@@ -221,8 +443,9 @@ Tests chạy offline bằng phản hồi HTTP giả lập: phạm vi URL/redirec
 miền mới và sitemap, Unicode, lọc danh mục, HTTP 304, cập nhật không trùng bản ghi,
 giữ tệp khi bóc tách lỗi, chạy tiếp và xử lý tài liệu gỡ.
 
-Giới hạn: không render JavaScript, không truy cập đăng nhập, không bảo đảm tìm hết
-miền con hoặc thu thập đủ mọi bài. Chưa gồm dịch vụ Lucene/giao diện tìm kiếm.
+Giới hạn crawler: không render JavaScript, không truy cập đăng nhập, không bảo đảm
+tìm hết miền con hoặc thu thập đủ mọi bài. Dịch vụ và giao diện tìm kiếm được mô tả
+ở đầu README này.
 
 Tài liệu tham khảo:
 - https://docs.python.org/3/library/urllib.robotparser.html

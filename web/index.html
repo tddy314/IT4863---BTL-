@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#a6192e">
+  <meta name="description" content="Tìm bài viết, thông báo và tài liệu từ Đại học Bách khoa Hà Nội cùng các website trực thuộc.">
+  <title>HUST Search · Tìm kiếm tri thức Bách khoa</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Đến nội dung chính</a>
+  <header class="header">
+    <a class="brand" href="/" aria-label="HUST Search, trang chủ">
+      <svg class="brand-mark" viewBox="0 0 36 40" aria-hidden="true"><path d="M0 0h36v28L18 40 0 28z" fill="currentColor"/><path d="M10 10v17m16-17v17M10 18h16" fill="none" stroke="#fff" stroke-width="4"/></svg>
+      <span>HUST<span class="brand-light"> Search</span><small>KHÁM PHÁ TRI THỨC BÁCH KHOA</small></span>
+    </a>
+    <nav aria-label="Điều hướng chính">
+      <span class="scope"><i></i> Kho dữ liệu HUST</span>
+      <button class="text-button" id="help-open" type="button">Cách tìm <span aria-hidden="true">↗</span></button>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="search-area" aria-labelledby="hero-title">
+      <div class="intro" id="intro">
+        <p class="eyebrow"><span></span> TÌM KIẾM THÔNG TIN · ĐẠI HỌC BÁCH KHOA HÀ NỘI</p>
+        <h1 id="hero-title">Tri thức Bách khoa.<br><span>Một nơi tìm kiếm.</span></h1>
+        <p class="description">Bài viết, thông báo và tài liệu từ các website Bách khoa.<br class="desktop-break"> Tìm điều bạn cần, từ một ô tìm kiếm.</p>
+      </div>
+      <form id="search-form" role="search" class="search-form">
+        <label class="sr-only" for="query">Từ khóa tìm kiếm</label>
+        <svg viewBox="0 0 24 24" class="search-icon" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
+        <input id="query" name="q" type="search" maxlength="300" placeholder="Bạn đang tìm kiếm điều gì?" autocomplete="off" required>
+        <kbd class="shortcut" aria-hidden="true">/</kbd>
+        <button type="submit" class="primary-button" id="search-submit">Tìm kiếm <span aria-hidden="true">→</span></button>
+      </form>
+      <div class="suggestions" id="suggestions"><span>Thử tìm</span><button type="button" data-query="học bổng">Học bổng <span>↗</span></button><button type="button" data-query="tuyển sinh">Tuyển sinh <span>↗</span></button><button type="button" data-query="nghiên cứu khoa học">Nghiên cứu khoa học <span>↗</span></button></div>
+    </section>
+
+    <section id="home" class="home" aria-label="Thông tin kho dữ liệu">
+      <div class="collection-caption"><span>MỘT KHO DỮ LIỆU, NHIỀU GÓC NHÌN</span><span class="caption-line"></span><span>01 — KHÁM PHÁ</span></div>
+      <div class="collection-grid">
+        <div class="collection-intro"><span class="small-label">KẾT NỐI THÔNG TIN</span><h2>Từ toàn trường,<br>đến từng đơn vị.</h2><p>Tra cứu tập trung, dẫn về đúng nguồn.<br>Thông tin được giữ nguyên ngữ cảnh<br class="desktop-break"> và liên kết tới website gốc.</p></div>
+        <div class="metric"><span class="metric-number" id="document-count">—</span><h3>Tài liệu có thể tìm kiếm</h3><p>Bài viết, thông báo, tài liệu<br>đã được thu thập và lập chỉ mục.</p></div>
+        <div class="metric"><span class="metric-number" id="domain-count">—</span><h3>Website trong kho dữ liệu</h3><p>Gồm miền chính hust.edu.vn<br>và các website trực thuộc.</p></div>
+      </div>
+      <div id="home-status" class="home-note" role="status">Đang kết nối kho dữ liệu…</div>
+    </section>
+
+    <section id="workspace" class="workspace" aria-label="Kết quả tìm kiếm" hidden>
+      <aside class="filters" aria-labelledby="filter-title">
+        <div class="filter-heading"><h2 id="filter-title">Bộ lọc</h2><button id="reset-filters" class="text-button" type="button">Đặt lại</button></div>
+        <div class="filter-field"><label for="domain">Website</label><select id="domain"><option value="">Tất cả website</option></select><p>Lọc chính xác theo website nguồn.</p></div>
+        <fieldset><legend>Loại nội dung</legend>
+          <label class="radio-row"><input type="radio" name="type" value="all" checked><span>Tất cả nội dung</span></label>
+          <label class="radio-row"><input type="radio" name="type" value="html"><span>Bài viết / trang web</span></label>
+          <label class="radio-row"><input type="radio" name="type" value="pdf"><span>Tài liệu PDF</span><span class="tiny-badge">PDF</span></label>
+          <label class="radio-row"><input type="radio" name="type" value="other"><span>Tài liệu khác</span></label>
+        </fieldset>
+        <div class="filter-field"><label for="mode">Cách khớp từ khóa</label><select id="mode"><option value="all">Chứa tất cả các từ</option><option value="any">Chứa ít nhất một từ</option><option value="phrase">Đúng cụm từ</option></select></div>
+        <div class="filter-tip"><span aria-hidden="true">✳</span><p>Có dấu hay không dấu,<br>bạn đều tìm được.</p></div>
+      </aside>
+
+      <div class="results-panel">
+        <div class="results-toolbar"><div><p id="results-summary" role="status" aria-live="polite"></p><span id="results-context"></span></div><details class="export-menu" id="export-menu"><summary>Xuất kết quả <span aria-hidden="true">↓</span></summary><div class="export-options"><a id="export-csv" href="#" download>Excel / CSV</a><a id="export-json" href="#" download>JSON</a><small>Tối đa 1.000 kết quả đầu tiên</small></div></details></div>
+        <div id="active-filters" class="active-filters"></div>
+        <div id="results" aria-busy="false"></div>
+        <nav id="pagination" class="pagination" aria-label="Phân trang kết quả"></nav>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer"><span>HUST Search <span class="footer-dot">·</span> Bài tập lớn Tìm kiếm thông tin</span><span>Chỉ thu thập từ hust.edu.vn và các miền con <span aria-hidden="true">↗</span></span></footer>
+
+  <dialog id="help-dialog" class="dialog help-dialog" aria-labelledby="help-title"><div class="dialog-top"><span class="eyebrow">TÌM ĐÚNG THỨ BẠN CẦN</span><button class="icon-button" data-close aria-label="Đóng hướng dẫn" type="button">×</button></div><h2 id="help-title">Tìm kiếm, thật đơn giản.</h2><div class="help-step"><span>01</span><div><h3>Bắt đầu bằng từ khóa</h3><p>Nhập chủ đề, tên bài viết hoặc thông báo. Ví dụ: <button data-query="học bổng" type="button" class="inline-query">học bổng</button>. Bạn có thể gõ có dấu hoặc không dấu.</p></div></div><div class="help-step"><span>02</span><div><h3>Thu hẹp kết quả</h3><p>Chọn website, loại tài liệu hoặc chế độ “Đúng cụm từ” để tìm sát hơn. Nếu chưa thấy, thử “Chứa ít nhất một từ”.</p></div></div><div class="help-step"><span>03</span><div><h3>Đọc trước, mở nguồn gốc</h3><p>Chọn tiêu đề để xem văn bản đã thu thập, hoặc “Mở trang gốc” để đọc nội dung đầy đủ và mới nhất.</p></div></div><p class="help-footnote">Kho tìm kiếm là dữ liệu đã thu thập, chưa bao gồm toàn bộ nội dung trên các website HUST. Dùng phím <kbd>/</kbd> để đến ô tìm kiếm.</p></dialog>
+
+  <dialog id="document-dialog" class="dialog document-dialog" aria-labelledby="document-title"><div class="dialog-top"><span id="document-source" class="source-name"></span><button class="icon-button" data-close aria-label="Đóng nội dung tài liệu" type="button">×</button></div><div id="document-body"></div></dialog>
+  <div class="sr-only" id="announcer" role="alert"></div>
+</body>
+</html>
