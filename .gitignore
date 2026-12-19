@@ -8,3 +8,7 @@ extract-new/
 
 # Tai lieu giai thich noi bo, khong dua len Git.
 /local-reports/
+
+# File tam cua macOS va pytest
+.DS_Store
+.pytest_cache/

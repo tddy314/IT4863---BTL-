@@ -4,6 +4,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # cho phep chay tu bat ky thu muc nao
+
 from hust_collect.__main__ import Crawler, FetchError, Store, canonical_url, export_data, parser, seed_reference
 from hust_collect.processing import extract_html, fold_text, outgoing_links, sitemap_links, tree_for
 

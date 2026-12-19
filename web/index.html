@@ -33,7 +33,9 @@
       <form id="search-form" role="search" class="search-form">
         <label class="sr-only" for="query">Từ khóa tìm kiếm</label>
         <svg viewBox="0 0 24 24" class="search-icon" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
-        <input id="query" name="q" type="search" maxlength="300" placeholder="Bạn đang tìm kiếm điều gì?" autocomplete="off" required>
+        <input id="query" name="q" type="search" maxlength="300" placeholder="Bạn đang tìm kiếm điều gì?" autocomplete="off" required
+          role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="keyword-list" aria-haspopup="listbox">
+        <ul id="keyword-list" class="keyword-list" role="listbox" aria-label="Gợi ý từ khóa" hidden></ul>
         <kbd class="shortcut" aria-hidden="true">/</kbd>
         <button type="submit" class="primary-button" id="search-submit">Tìm kiếm <span aria-hidden="true">→</span></button>
       </form>
@@ -62,12 +64,14 @@
           <label class="radio-row"><input type="radio" name="type" value="other"><span>Tài liệu khác</span></label>
         </fieldset>
         <div class="filter-field"><label for="mode">Cách khớp từ khóa</label><select id="mode"><option value="all">Chứa tất cả các từ</option><option value="any">Chứa ít nhất một từ</option></select><p>Tìm nguyên câu: đặt cụm từ trong "…".</p></div>
+        <div class="filter-field feedback-field"><label class="check-row"><input type="checkbox" id="prf"><span>Mở rộng theo kết quả đầu (phản hồi giả lập)</span></label><p>Coi 5 kết quả đầu là liên quan, thêm từ khóa của chúng để sắp xếp lại.</p></div>
         <div class="filter-tip"><span aria-hidden="true">✳</span><p>Có dấu hay không dấu,<br>bạn đều tìm được.</p></div>
       </aside>
 
       <div class="results-panel">
         <div class="results-toolbar"><div><p id="results-summary" role="status" aria-live="polite"></p><span id="results-context"></span></div><details class="export-menu" id="export-menu"><summary>Xuất kết quả <span aria-hidden="true">↓</span></summary><div class="export-options"><a id="export-csv" href="#" download>Excel / CSV</a><a id="export-json" href="#" download>JSON</a><small>Tối đa 1.000 kết quả đầu tiên</small></div></details></div>
         <div id="spelling" class="spelling" role="status" aria-live="polite" hidden></div>
+        <div id="expanded" class="expanded" aria-live="polite" hidden></div>
         <div id="active-filters" class="active-filters"></div>
         <div id="results" aria-busy="false"></div>
         <nav id="pagination" class="pagination" aria-label="Phân trang kết quả"></nav>
@@ -77,7 +81,7 @@
 
   <footer class="footer"><span>HUST Search <span class="footer-dot">·</span> Bài tập lớn Tìm kiếm thông tin</span><span>Chỉ thu thập từ hust.edu.vn và các miền con <span aria-hidden="true">↗</span></span></footer>
 
-  <dialog id="help-dialog" class="dialog help-dialog" aria-labelledby="help-title"><div class="dialog-top"><span class="eyebrow">TÌM ĐÚNG THỨ BẠN CẦN</span><button class="icon-button" data-close aria-label="Đóng hướng dẫn" type="button">×</button></div><h2 id="help-title">Tìm kiếm, thật đơn giản.</h2><div class="help-step"><span>01</span><div><h3>Bắt đầu bằng từ khóa</h3><p>Nhập chủ đề, tên bài viết hoặc thông báo. Ví dụ: <button data-query="học bổng" type="button" class="inline-query">học bổng</button>. Bạn có thể gõ có dấu hoặc không dấu. Nếu gõ sai chính tả, hệ thống sẽ gợi ý “Có phải bạn muốn tìm…”.</p></div></div><div class="help-step"><span>02</span><div><h3>Tìm nguyên câu, thu hẹp kết quả</h3><p>Đặt cụm từ trong dấu ngoặc kép để tìm đúng nguyên câu, ví dụ <button data-query='"trí tuệ nhân tạo"' type="button" class="inline-query">"trí tuệ nhân tạo"</button>. Có thể kết hợp: <code>"học bổng" samsung</code>. Lọc thêm theo website hoặc loại tài liệu; nếu chưa thấy, thử “Chứa ít nhất một từ”.</p></div></div><div class="help-step"><span>03</span><div><h3>Đọc trước, mở nguồn gốc</h3><p>Chọn tiêu đề để xem văn bản đã thu thập, hoặc “Mở trang gốc” để đọc nội dung đầy đủ và mới nhất.</p></div></div><p class="help-footnote">Kho tìm kiếm là dữ liệu đã thu thập, chưa bao gồm toàn bộ nội dung trên các website HUST. Dùng phím <kbd>/</kbd> để đến ô tìm kiếm.</p></dialog>
+  <dialog id="help-dialog" class="dialog help-dialog" aria-labelledby="help-title"><div class="dialog-top"><span class="eyebrow">TÌM ĐÚNG THỨ BẠN CẦN</span><button class="icon-button" data-close aria-label="Đóng hướng dẫn" type="button">×</button></div><h2 id="help-title">Tìm kiếm, thật đơn giản.</h2><div class="help-step"><span>01</span><div><h3>Bắt đầu bằng từ khóa</h3><p>Nhập chủ đề, tên bài viết hoặc thông báo. Ví dụ: <button data-query="học bổng" type="button" class="inline-query">học bổng</button>. Bạn có thể gõ có dấu hoặc không dấu. Khi đang gõ, chọn từ khóa gợi ý bằng chuột hoặc phím ↑/↓ và Enter. Nếu gõ sai chính tả, hệ thống sẽ gợi ý “Có phải bạn muốn tìm…”. Từ viết tắt được mở rộng tự động, ví dụ <button data-query="ktx" type="button" class="inline-query">ktx</button> → ký túc xá.</p></div></div><div class="help-step"><span>02</span><div><h3>Tìm nguyên câu, thu hẹp kết quả</h3><p>Đặt cụm từ trong dấu ngoặc kép để tìm đúng nguyên câu, ví dụ <button data-query='"trí tuệ nhân tạo"' type="button" class="inline-query">"trí tuệ nhân tạo"</button>. Có thể kết hợp: <code>"học bổng" samsung</code>. Lọc thêm theo website hoặc loại tài liệu; nếu chưa thấy, thử “Chứa ít nhất một từ”.</p></div></div><div class="help-step"><span>03</span><div><h3>Đọc trước, mở nguồn gốc</h3><p>Chọn tiêu đề để xem văn bản đã thu thập, hoặc “Mở trang gốc” để đọc nội dung đầy đủ và mới nhất.</p></div></div><p class="help-footnote">Kho tìm kiếm là dữ liệu đã thu thập, chưa bao gồm toàn bộ nội dung trên các website HUST. Dùng phím <kbd>/</kbd> để đến ô tìm kiếm.</p></dialog>
 
   <dialog id="document-dialog" class="dialog document-dialog" aria-labelledby="document-title"><div class="dialog-top"><span id="document-source" class="source-name"></span><button class="icon-button" data-close aria-label="Đóng nội dung tài liệu" type="button">×</button></div><div id="document-body"></div></dialog>
   <div class="sr-only" id="announcer" role="alert"></div>

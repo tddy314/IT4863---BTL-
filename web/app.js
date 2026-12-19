@@ -2,10 +2,13 @@
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 const number = new Intl.NumberFormat('vi-VN');
-const state = {q: '', domain: '', type: 'all', mode: 'all', page: 1, exact: ''};
-let searchController, documentController;
+// syn='0': no synonym expansion; prf='1': pseudo-relevance feedback (phản hồi giả lập).
+const state = {q: '', domain: '', type: 'all', mode: 'all', page: 1, exact: '', syn: '', prf: ''};
+let searchController, documentController, suggestController;
 // Query actually searched (may be the spelling correction), used for highlighting.
 let shownQuery = '';
+// Synonyms added by the server ("ktx" -> "ký túc xá") are highlighted too.
+let shownSynonyms = [];
 
 function node(tag, className, text) {
   const el = document.createElement(tag);
@@ -18,6 +21,7 @@ const WORD = /[\p{L}\p{N}]+/gu;
 function queryParts(q) {
   const phrases = [];
   const free = q.replace(/["“”]([^"“”]*)(?:["“”]|$)/g, (m, p) => { phrases.push(p); return ' '; });
+  for (const s of shownSynonyms) for (const to of s.to) phrases.push(to);
   return {phrases: phrases.map(p => fold(p).match(WORD) || []).filter(p => p.length), free: new Set(fold(free).match(WORD) || [])};
 }
 // Highlight whole "..." phrases where they occur, and single free-text words.
@@ -61,7 +65,7 @@ async function api(path, signal) {
 }
 function params(extra = {}) {
   const p = new URLSearchParams({...state, ...extra});
-  if (!state.exact) p.delete('exact');
+  for (const key of ['exact', 'syn', 'prf']) if (!state[key]) p.delete(key);
   return p;
 }
 function syncControls() {
@@ -69,6 +73,7 @@ function syncControls() {
   $('#domain').value = state.domain;
   $('#mode').value = state.mode;
   $$('input[name=type]').forEach(el => { el.checked = el.value === state.type; });
+  $('#prf').checked = state.prf === '1';
 }
 function fromUrl() {
   const p = new URLSearchParams(location.search);
@@ -78,6 +83,8 @@ function fromUrl() {
   // Old links with mode=phrase become the "..." syntax.
   if (p.get('mode') === 'phrase' && state.q && !state.q.includes('"')) state.q = `"${state.q}"`;
   state.exact = p.get('exact') === '1' ? '1' : '';
+  state.syn = p.get('syn') === '0' ? '0' : '';
+  state.prf = p.get('prf') === '1' ? '1' : '';
   state.type = ['all', 'html', 'pdf', 'other'].includes(p.get('type')) ? p.get('type') : 'all';
   state.page = Math.max(1, Math.min(1000, parseInt(p.get('page'), 10) || 1));
   syncControls();
@@ -122,6 +129,7 @@ function filterChips() {
   if (state.domain) items.push(['domain', state.domain, '']);
   if (state.type !== 'all') items.push(['type', {html: 'Trang web', pdf: 'PDF', other: 'Tài liệu khác'}[state.type], 'all']);
   if (state.mode !== 'all') items.push(['mode', 'Ít nhất một từ', 'all']);
+  if (state.prf) items.push(['prf', 'Phản hồi giả lập', '']);
   for (const [key, label, fallback] of items) {
     const chip = node('button', 'filter-chip', label);
     chip.type = 'button'; chip.setAttribute('aria-label', `Bỏ bộ lọc ${label}`);
@@ -207,6 +215,31 @@ function spelling(data) {
     line.append(go, '?'); root.append(line); root.hidden = false;
   }
 }
+// "Đã mở rộng: ktx → ký túc xá" and the terms added by pseudo-relevance feedback.
+function expanded(data) {
+  const root = $('#expanded'); root.replaceChildren(); root.hidden = true;
+  if (data.synonyms?.length) {
+    const line = node('p', '', 'Đã mở rộng: ');
+    data.synonyms.forEach((s, i) => {
+      if (i) line.append(' · ');
+      line.append(node('strong', '', s.from), ' → ', s.to.join(', '));
+    });
+    line.append(' · ');
+    const off = node('button', 'link-button', 'Chỉ tìm đúng từ đã gõ'); off.type = 'button';
+    off.addEventListener('click', () => { state.syn = '0'; state.page = 1; runSearch(); });
+    line.append(off); root.append(line); root.hidden = false;
+  } else if (state.syn === '0') {
+    const line = node('p', '', 'Không mở rộng từ đồng nghĩa. ');
+    const on = node('button', 'link-button', 'Bật lại'); on.type = 'button';
+    on.addEventListener('click', () => { state.syn = ''; state.page = 1; runSearch(); });
+    line.append(on); root.append(line); root.hidden = false;
+  }
+  if (data.feedback) {
+    const line = node('p', '', data.expansion?.length ? 'Phản hồi giả lập đã thêm: ' : 'Phản hồi giả lập: không tìm thấy từ mở rộng phù hợp.');
+    if (data.expansion?.length) line.append(node('strong', '', data.expansion.join(', ')));
+    root.append(line); root.hidden = false;
+  }
+}
 function pageButton(label, page, current = false, disabled = false, cls = '') {
   const button = node('button', cls, label); button.type = 'button'; button.disabled = disabled;
   button.setAttribute('aria-label', current ? `Trang ${page}, trang hiện tại` : `Đến trang ${page}`);
@@ -240,7 +273,7 @@ async function runSearch(push = true, scroll = false) {
   document.title = `${state.q} · HUST Search`;
   $('#results-summary').textContent = 'Đang tìm kiếm…'; $('#results-context').textContent = '';
   $('#results').setAttribute('aria-busy', 'true'); $('#pagination').replaceChildren();
-  $('#export-menu').hidden = true; $('#spelling').hidden = true; skeleton(); filterChips();
+  $('#export-menu').hidden = true; $('#spelling').hidden = true; $('#expanded').hidden = true; skeleton(); filterChips();
   if (scroll) $('#search-form').scrollIntoView({block: 'start', behavior: 'instant'});
   try {
     const data = await api('/api/search?' + params(), signal);
@@ -248,12 +281,12 @@ async function runSearch(push = true, scroll = false) {
     if (data.total_hits && state.page > Math.min(data.pages, 1000)) {
       state.page = 1; syncControls(); await runSearch(push); return;
     }
-    shownQuery = data.query;
+    shownQuery = data.query; shownSynonyms = data.synonyms || [];
     $('#results-summary').textContent = `${number.format(data.total_hits)} kết quả cho ${/["“”]/.test(data.query) ? data.query : `“${data.query}”`}`;
     const phrases = data.phrases || [];
     $('#results-context').textContent = (phrases.length ? `Tìm nguyên câu: ${phrases.map(p => `“${p}”`).join(', ')} · ` : '')
       + `Sắp xếp theo độ liên quan · ${number.format(data.elapsed_ms)} ms`;
-    spelling(data);
+    spelling(data); expanded(data);
     $('#results').replaceChildren(...data.results.map(resultCard));
     if (!data.results.length) {
       const filtered = state.domain || state.type !== 'all';
@@ -324,14 +357,75 @@ async function openDocument(item) {
 }
 function startQuery(q) {
   $$('dialog[open]').forEach(d => d.close());
-  state.q = q.trim(); state.page = 1; state.exact = ''; syncControls(); runSearch();
+  closeKeywords();
+  state.q = q.trim(); state.page = 1; state.exact = ''; state.syn = ''; syncControls(); runSearch();
 }
+// Keyword suggestions while typing: ARIA combobox, ↑/↓ to move, Enter to search, Esc to close.
+const keywordInput = $('#query'), keywordList = $('#keyword-list');
+let keywordTimer, keywordActive = -1, keywordItems = [], keywordTyped = '';
+function closeKeywords() {
+  clearTimeout(keywordTimer); suggestController?.abort();
+  keywordList.hidden = true; keywordList.replaceChildren(); keywordItems = []; keywordActive = -1;
+  keywordInput.setAttribute('aria-expanded', 'false'); keywordInput.removeAttribute('aria-activedescendant');
+}
+function markKeyword(index) {
+  keywordActive = index;
+  $$('li', keywordList).forEach((li, i) => li.setAttribute('aria-selected', String(i === index)));
+  if (index >= 0) {
+    const li = keywordList.children[index];
+    keywordInput.setAttribute('aria-activedescendant', li.id); li.scrollIntoView({block: 'nearest'});
+    keywordInput.value = keywordItems[index].text;
+  } else { keywordInput.removeAttribute('aria-activedescendant'); keywordInput.value = keywordTyped; }
+}
+function showKeywords(items) {
+  keywordItems = items; keywordActive = -1;
+  if (!items.length || document.activeElement !== keywordInput) { closeKeywords(); return; }
+  keywordList.replaceChildren(...items.map((item, i) => {
+    const li = node('li'); li.id = `keyword-${i}`; li.setAttribute('role', 'option'); li.setAttribute('aria-selected', 'false');
+    const label = node('span'); const [from, to] = item.highlight || [0, 0];
+    label.append(item.text.slice(0, from), node('b', '', item.text.slice(from, to)), item.text.slice(to));
+    li.append(label, node('small', '', `${number.format(item.documents)} tài liệu`));
+    // mousedown keeps focus in the input (no blur before the click is handled).
+    li.addEventListener('mousedown', event => { event.preventDefault(); startQuery(item.text); });
+    return li;
+  }));
+  keywordList.hidden = false; keywordInput.setAttribute('aria-expanded', 'true');
+}
+async function loadKeywords() {
+  const typed = keywordInput.value;
+  keywordTyped = typed;
+  // No suggestions inside "..." phrases or for very long input.
+  if (!typed.trim() || typed.length > 100 || (typed.match(/["“”]/g) || []).length % 2) { closeKeywords(); return; }
+  suggestController?.abort(); suggestController = new AbortController();
+  const {signal} = suggestController;
+  try {
+    const data = await api('/api/suggest?' + new URLSearchParams({q: typed, size: 8}), signal);
+    if (!signal.aborted && keywordInput.value === typed) showKeywords(data.suggestions || []);
+  } catch { if (!signal.aborted) closeKeywords(); }
+}
+keywordInput.addEventListener('input', () => { clearTimeout(keywordTimer); keywordTimer = setTimeout(loadKeywords, 150); });
+keywordInput.addEventListener('keydown', event => {
+  const open = !keywordList.hidden && keywordItems.length;
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if (!open) { if (event.key === 'ArrowDown' && keywordInput.value.trim()) { event.preventDefault(); loadKeywords(); } return; }
+    event.preventDefault();
+    const n = keywordItems.length, step = event.key === 'ArrowDown' ? 1 : -1;
+    // -1 = back to what was typed.
+    markKeyword(((keywordActive + 1 + step + n + 1) % (n + 1)) - 1);
+  } else if (event.key === 'Escape' && open) {
+    event.preventDefault(); event.stopPropagation(); markKeyword(-1); closeKeywords();
+  } else if (event.key === 'Enter' && open && keywordActive >= 0) {
+    event.preventDefault(); startQuery(keywordItems[keywordActive].text);
+  }
+});
+keywordInput.addEventListener('blur', () => setTimeout(closeKeywords, 100));
 $('#search-form').addEventListener('submit', event => { event.preventDefault(); startQuery($('#query').value); });
 $$('[data-query]').forEach(button => button.addEventListener('click', () => startQuery(button.dataset.query)));
 $('#domain').addEventListener('change', event => { state.domain = event.target.value; state.page = 1; runSearch(); });
 $('#mode').addEventListener('change', event => { state.mode = event.target.value; state.page = 1; runSearch(); });
 $$('input[name=type]').forEach(input => input.addEventListener('change', () => { state.type = input.value; state.page = 1; runSearch(); }));
-$('#reset-filters').addEventListener('click', () => { state.domain = ''; state.type = state.mode = 'all'; state.page = 1; syncControls(); runSearch(); });
+$('#prf').addEventListener('change', event => { state.prf = event.target.checked ? '1' : ''; state.page = 1; runSearch(); });
+$('#reset-filters').addEventListener('click', () => { state.domain = ''; state.type = state.mode = 'all'; state.prf = ''; state.page = 1; syncControls(); runSearch(); });
 $('#help-open').addEventListener('click', () => $('#help-dialog').showModal());
 $$('[data-close]').forEach(button => button.addEventListener('click', () => button.closest('dialog').close()));
 $$('dialog').forEach(dialog => dialog.addEventListener('click', event => {

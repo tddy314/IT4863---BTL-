@@ -514,6 +514,60 @@ public class HustSearch {
 
     /** ranking=false returns only the matching part (used to count hits for spelling suggestions). */
     static Query query(String text, Analyzer analysis, boolean syntax, String mode, boolean ranking) throws Exception {
+        return query(text, analysis, syntax, mode, ranking, null, null);
+    }
+
+    /**
+     * Free text where a word or word sequence belongs to a synonym group: that part matches
+     * (what was typed) OR (each alternative as a phrase, score x Synonyms.BOOST). Text inside
+     * "..." is never expanded. Expansions used are added to {@code used} (may be null).
+     */
+    static Query freeQuery(String free, Analyzer analysis, MultiFieldQueryParser parser, String mode,
+                           Synonyms synonyms, List<Map<String,Object>> used) throws Exception {
+        List<String> tokens = terms(analysis, "content", free);
+        List<Synonyms.Match> matches = synonyms == null ? List.of() : synonyms.find(tokens);
+        if (matches.isEmpty()) return parser.parse(QueryParser.escape(free));
+        // Written words of the query, for display, when they line up with the analysed tokens.
+        List<String> written = new ArrayList<>();
+        Matcher w = SpellSuggester.WORD.matcher(nfc(free));
+        while (w.find()) written.add(w.group());
+        if (written.size() != tokens.size()) written = null;
+        BooleanClause.Occur occur = mode.equals("any") ? BooleanClause.Occur.SHOULD : BooleanClause.Occur.MUST;
+        BooleanQuery.Builder out = new BooleanQuery.Builder();
+        int next = 0;
+        for (Synonyms.Match m : matches) {
+            for (; next < m.start; next++) out.add(parser.parse(QueryParser.escape(tokens.get(next))), occur);
+            BooleanQuery.Builder typed = new BooleanQuery.Builder();
+            for (int i = m.start; i < m.end; i++) typed.add(parser.parse(QueryParser.escape(tokens.get(i))), BooleanClause.Occur.MUST);
+            BooleanQuery.Builder unit = new BooleanQuery.Builder().add(typed.build(), BooleanClause.Occur.SHOULD);
+            // The typed words form a known term ("ky tuc xa"): adjacent occurrences rank higher.
+            if (m.end - m.start > 1)
+                unit.add(parser.parse("\"" + QueryParser.escape(String.join(" ", tokens.subList(m.start, m.end))) + "\""), BooleanClause.Occur.SHOULD);
+            List<String> to = new ArrayList<>();
+            for (List<String> alt : m.alternatives) {
+                String joined = String.join(" ", alt);
+                Query q = parser.parse(alt.size() == 1 ? QueryParser.escape(joined) : "\"" + QueryParser.escape(joined) + "\"");
+                // Not scaled by phrase length: tried, it ranked stray "ktx" pages above "ký túc xá" ones
+                // (MAP@10 on lucene-search/eval_queries.json 0.865 -> 0.838).
+                unit.add(new BoostQuery(q, Synonyms.BOOST), BooleanClause.Occur.SHOULD);
+                to.add(synonyms.written(alt));
+            }
+            out.add(unit.build(), occur);
+            next = m.end;
+            if (used != null) {
+                Map<String,Object> item = new LinkedHashMap<>();
+                item.put("from", written == null ? synonyms.written(tokens.subList(m.start, m.end))
+                    : String.join(" ", written.subList(m.start, m.end)));
+                item.put("to", to);
+                used.add(item);
+            }
+        }
+        for (; next < tokens.size(); next++) out.add(parser.parse(QueryParser.escape(tokens.get(next))), occur);
+        return out.build();
+    }
+
+    static Query query(String text, Analyzer analysis, boolean syntax, String mode, boolean ranking,
+                       Synonyms synonyms, List<Map<String,Object>> used) throws Exception {
         MultiFieldQueryParser parser = new MultiFieldQueryParser(new String[]{"title", "anchor", "content"},
             analysis, Map.of("title", TITLE_BOOST, "anchor", ANCHOR_BOOST, "content", CONTENT_BOOST));
         parser.setDefaultOperator(mode.equals("any") ? QueryParser.Operator.OR : QueryParser.Operator.AND);
@@ -532,7 +586,7 @@ public class HustSearch {
                     matching.add(parser.parse("\"" + QueryParser.escape(phrase) + "\""), BooleanClause.Occur.MUST);
             if (terms(analysis, "content", free).isEmpty()) free = "";
             if (!free.isEmpty())
-                matching.add(parser.parse(QueryParser.escape(free)), BooleanClause.Occur.MUST);
+                matching.add(freeQuery(free, analysis, parser, mode, synonyms, used), BooleanClause.Occur.MUST);
         }
         BooleanQuery base = matching.build();
         if (base.clauses().isEmpty()) throw new IllegalArgumentException("Truy vấn chưa có từ khóa hợp lệ.");

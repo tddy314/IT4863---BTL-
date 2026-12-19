@@ -1,0 +1,27 @@
+{
+ "note": "Phán đoán liên quan GIẢ LẬP theo luật (không phải nhãn của người). Một kết quả được coi là liên quan khi tiêu đề, giới thiệu (desc) hoặc URL chứa một cụm trong 'any' (so khớp nguyên từ, không phân biệt hoa/thường và dấu), và chứa thêm ít nhất một cụm của mỗi nhóm trong 'all'; hoặc website nằm trong 'hosts'.",
+ "queries": [
+  {"query": "ktx", "any": ["ký túc xá", "ktx"], "hosts": ["ktx.hust.edu.vn"]},
+  {"query": "ky tuc xa", "any": ["ký túc xá", "ktx"], "hosts": ["ktx.hust.edu.vn"]},
+  {"query": "CNTT", "any": ["công nghệ thông tin", "cntt"]},
+  {"query": "thạc sỹ", "any": ["thạc sĩ", "thạc sỹ"]},
+  {"query": "khoa hoc may tinh", "any": ["khoa học máy tính", "khmt", "computer science"]},
+  {"query": "học bổng", "any": ["học bổng", "hoc-bong"]},
+  {"query": "tuyển sinh 2026", "any": ["tuyển sinh", "tuyen-sinh"], "all": [["2026"]]},
+  {"query": "lịch thi cuối kỳ", "any": ["lịch thi", "lich-thi"], "all": [["cuối kỳ", "cuối kì", "học kỳ", "học kì", "kỳ"]]},
+  {"query": "học phí", "any": ["học phí", "hoc-phi"]},
+  {"query": "điều kiện tốt nghiệp kỹ sư", "any": ["tốt nghiệp"], "all": [["điều kiện", "xét", "quy chế", "quy định", "đồ án", "hướng dẫn"]]},
+  {"query": "trí tuệ nhân tạo", "any": ["trí tuệ nhân tạo", "artificial intelligence"]},
+  {"query": "NCKH", "any": ["nghiên cứu khoa học", "nckh"]},
+  {"query": "sinh viên nghiên cứu khoa học", "any": ["sinh viên nghiên cứu khoa học", "svnckh"]},
+  {"query": "đồ án tốt nghiệp", "any": ["đồ án tốt nghiệp", "đatn"]},
+  {"query": "CLB", "any": ["câu lạc bộ", "clb"]},
+  {"query": "KSTN", "any": ["kỹ sư tài năng", "kstn"]},
+  {"query": "giáo dục thể chất", "any": ["giáo dục thể chất", "gdtc"]},
+  {"query": "đánh giá tư duy", "any": ["đánh giá tư duy", "tsa", "đgtd"]},
+  {"query": "học kì", "any": ["học kỳ", "học kì"]},
+  {"query": "thực tập doanh nghiệp", "any": ["thực tập"], "all": [["doanh nghiệp", "công ty"]]},
+  {"query": "hợp tác quốc tế", "any": ["hợp tác quốc tế", "htqt"]},
+  {"query": "lý luận chính trị", "any": ["lý luận chính trị", "lí luận chính trị", "llct"]}
+ ]
+}

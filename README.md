@@ -158,6 +158,64 @@ Các ngưỡng 3 tài liệu, 2 ký tự, 1 ký tự theo ngữ cảnh là giá 
 Bản cài đặt cũ cần tải thêm `lucene-suggest-9.12.3.jar`: chạy lại `python scripts/app.py setup`
 (chỉ tải các tệp còn thiếu).
 
+### Từ điển đồng nghĩa, phản hồi giả lập, gợi ý từ khóa (mục 9/9, 11/11)
+
+**Từ điển đồng nghĩa** tổng hợp từ chính dữ liệu thu thập (`hust_collect/synonyms.py`), không cần từ
+điển ngoài, không cần lập chỉ mục lại:
+
+```powershell
+python -m hust_collect --data-dir data/hust synonyms --input data/hust/extract-new.jsonl
+# -> data/hust/synonyms.json; scripts/app.py index/refresh/prepare tự chạy bước này
+```
+
+1. Viết tắt được định nghĩa trong văn bản: `Ký túc xá (KTX)`, `KTX (Ký túc xá)`; chữ cái đầu các từ
+   (bỏ dấu, Đ→D) phải khớp. Giữ cặp có trong ≥3 tài liệu; viết tắt nhiều nghĩa chỉ giữ nghĩa chiếm ≥60%.
+2. Viết tắt không được định nghĩa: cùng xuất hiện trong một tài liệu với cụm từ có cùng chữ cái đầu
+   (`CNTT` … `công nghệ thông tin`); cụm này phải có trong ≥5% số tài liệu chứa viết tắt và ≥60% số ứng viên.
+3. Bỏ viết tắt trùng một từ thường gặp hơn (`LA`/là, `THE`/the, `TS`).
+4. Biến thể i/y có dấu thanh: sĩ/sỹ, kĩ/kỹ, kì/kỳ, lí/lý, quí/quý… (cả hai dạng ≥3 tài liệu).
+
+Trên bộ `extract-new`: 297 nhóm (102 viết tắt định nghĩa, 183 theo đồng xuất hiện, 12 i/y). Server đọc
+`synonyms.json` cạnh thư mục chỉ mục (tự nạp lại khi tệp đổi). Khi một từ/cụm của phần tìm tự do thuộc
+một nhóm, điều kiện khớp của nó thành (từ đã gõ) HOẶC (cụm đồng nghĩa, tìm nguyên cụm, trọng số ×0,6);
+không mở rộng trong `"..."`. API trả `synonyms` (`[{"from":"ktx","to":["ký túc xá"]}]`), `syn=0` để tắt.
+Còn nhiễu ở một số nhóm đồng xuất hiện hiếm (ví dụ `STC`, `SCI`); ngưỡng **CHỜ XÁC NHẬN**.
+
+**Phản hồi giả lập** (pseudo-relevance feedback, Rocchio, `lucene-search/src/Feedback.java`): `prf=1`
+(giao diện: ô "Mở rộng theo kết quả đầu"). Coi 5 kết quả đầu (sau gộp trùng) là liên quan; vector tf-idf
+từ tiêu đề + giới thiệu + 5.000 ký tự đầu (từ VnCoreNLP nếu chỉ mục có), chuẩn hóa độ dài, lấy trọng tâm;
+10 từ mới tốt nhất (bỏ từ dừng, từ có trong >10% tài liệu) thêm như mệnh đề tùy chọn trọng số
+β·w/max(w), α=1, β=0,5. Truy vấn gốc vẫn bắt buộc nên **số kết quả không đổi, chỉ đổi thứ tự**.
+API trả `expansion` (các từ đã thêm). Tham số **CHỜ XÁC NHẬN**.
+
+Đánh giá với phản hồi giả lập theo luật (`lucene-search/eval_queries.json`, 22 truy vấn; một kết quả
+"liên quan" nếu tiêu đề/giới thiệu/URL chứa cụm chuẩn, **không phải nhãn của người**):
+
+```powershell
+python scripts/app.py serve   # cửa sổ khác
+python scripts/evaluate_feedback.py --base http://127.0.0.1:8080
+# -> data/hust/search-output/eval_feedback.json / .csv
+```
+
+| Cấu hình | P@5 | P@10 | MAP@10 |
+|---|---|---|---|
+| gốc (`syn=0`) | 0,709 | 0,686 | 0,732 |
+| + đồng nghĩa | 0,818 | 0,750 | 0,865 |
+| + phản hồi giả lập | 0,709 | 0,686 | 0,749 |
+| cả hai | 0,809 | 0,754 | 0,864 |
+
+**Gợi ý từ khóa khi gõ** (`/api/suggest?q=<tiền tố>&size=8`, `KeywordSuggester.java`): từ điển cụm dựng
+một lần cho mỗi phiên bản chỉ mục từ tiêu đề, cụm giới thiệu ngắn, cụm 2–4 âm tiết của tiêu đề/giới thiệu
+có trong ≥3 tài liệu (bỏ cụm bị cắt dở như "học bách" của "đại học bách khoa") và các từ trong từ điển
+đồng nghĩa. So khớp không dấu ở đầu cụm, rồi ở đầu từ bên trong (`ky tuc` → *ký túc xá*); trả `text`,
+`documents`, `highlight`. Giao diện: combobox ARIA, ↑/↓, Enter, Esc, chạm/nhấp để tìm.
+
+**Chặn tự sửa sai.** Gợi ý/tự sửa chỉ được dùng khi: số từ bị đổi (khác nhau sau khi bỏ dấu) ≤ một nửa số
+từ (tối thiểu 1); truy vấn một từ chỉ khi từ ≥4 ký tự; mỗi từ đổi tối đa 1 ký tự nếu từ ≤4 ký tự, 2 ký tự
+nếu dài hơn (Damerau-Levenshtein); tự sửa thêm điều kiện truy vấn sau sửa có ≥3 kết quả. Ví dụ
+`qưerty asdf` nay ra 0 kết quả, không gợi ý (trước: tự sửa thành "query adds"); `tuyển sinhh`,
+`truog dai hoc` vẫn được tự sửa.
+
 ### Văn bản liên kết (anchor text) và liên kết đến
 
 Hai giả thuyết: (1) liên kết từ trang A tới trang B là một "phiếu bầu" cho B;

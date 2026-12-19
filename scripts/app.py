@@ -159,6 +159,8 @@ def build(data, segmentation):
     # that were never extracted. No network access.
     enriched = data / 'extract-new.jsonl'
     run('-m', 'hust_collect', '--data-dir', data, 'extract-new', '--input', source, '--output', enriched)
+    # Synonym dictionary (abbreviations, i/y spellings), read by the server at query time.
+    run('-m', 'hust_collect', '--data-dir', data, 'synonyms', '--input', enriched, '--output', data / 'synonyms.json')
     run('scripts/lucene.py', 'index', '--input', enriched,
         '--index', data / 'lucene-index', '--output', data / 'search-output',
         '--segmentation', segmentation)

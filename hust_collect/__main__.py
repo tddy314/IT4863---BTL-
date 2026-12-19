@@ -16,7 +16,6 @@ import time
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
-from lxml import etree
 import requests
 
 from .processing import (digest, extract_document, extract_html, fold_text,
@@ -515,6 +514,9 @@ def parser():
                         'add records for linked pages not yet extracted')
     n.add_argument('--input', help='documents.jsonl or sample JSON array (default: DATA_DIR/documents.jsonl)')
     n.add_argument('--output', help='.json array or .jsonl (default: DATA_DIR/extract-new.json)')
+    y = subs.add_parser('synonyms', help='Build a synonym dictionary (abbreviations, i/y spellings) from the records')
+    y.add_argument('--input', help='documents.jsonl, extract-new.json(l) or sample JSON array (default: DATA_DIR/extract-new.jsonl)')
+    y.add_argument('--output', help='Output JSON (default: DATA_DIR/synonyms.json)')
     return p
 
 
@@ -540,6 +542,15 @@ def main():
         if not source.is_file():
             p.error('extract-new: input not found: ' + str(source))
         print(json.dumps(write_extract_new(source, args.output or data / 'extract-new.json'), ensure_ascii=False, indent=2))
+        return
+    if args.command == 'synonyms':
+        # Offline: reads extracted records only; used by the search server at query time.
+        from .synonyms import write_synonyms
+        data = Path(args.data_dir)
+        source = Path(args.input) if args.input else data / 'extract-new.jsonl'
+        if not source.is_file():
+            p.error('synonyms: input not found: ' + str(source))
+        print(json.dumps(write_synonyms(source, args.output or data / 'synonyms.json'), ensure_ascii=False, indent=2))
         return
     if args.command == 'anchors':
         # Offline: reads extracted records only; no crawl database is needed.

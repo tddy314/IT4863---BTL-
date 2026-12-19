@@ -5,6 +5,8 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # cho phep chay tu bat ky thu muc nao
+
 from hust_collect.anchors import anchor_rejection, build_anchors, link_key, write_anchors
 from hust_collect.processing import outgoing_links, tree_for
 
