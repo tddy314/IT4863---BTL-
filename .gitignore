@@ -5,6 +5,8 @@ data/
 .tools/
 hust/
 extract-new/
+extract-new.zip
+all_extracted_results.zip
 
 # Tai lieu giai thich noi bo, khong dua len Git.
 /local-reports/
