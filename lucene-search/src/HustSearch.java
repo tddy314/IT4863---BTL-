@@ -15,6 +15,7 @@ import org.apache.lucene.analysis.standard.StandardTokenizer;
 import org.apache.lucene.analysis.core.WhitespaceTokenizer;
 import org.apache.lucene.analysis.miscellaneous.PerFieldAnalyzerWrapper;
 import org.apache.lucene.analysis.miscellaneous.ASCIIFoldingFilter;
+import org.apache.lucene.analysis.shingle.ShingleFilter;
 import org.apache.lucene.document.*;
 import org.apache.lucene.index.*;
 import org.apache.lucene.queryparser.classic.*;
@@ -30,6 +31,7 @@ public class HustSearch {
     static final String DEFAULT_OUTPUT = "data/hust/search-output";
     static VietnameseSegmenter segmenter;
     static final int WORD_BOOST_CHARS = 100_000;
+    static final float ACCENT_HINT_NEUTRAL_WEIGHT = .25f;
     static final Pattern NON_WORD = Pattern.compile("[^\\p{L}\\p{N}]+");
 
     static String duplicateKey(String content) throws Exception {
@@ -75,13 +77,19 @@ public class HustSearch {
     // The same analysis is used for documents and queries. This is syllable/token
     // analysis, not Vietnamese dictionary-based word segmentation.
     static Analyzer analyzer() {
-        Analyzer syllables = new Analyzer() {
+        Analyzer syllables = new Analyzer(Analyzer.PER_FIELD_REUSE_STRATEGY) {
             protected TokenStreamComponents createComponents(String field) {
                 StandardTokenizer tokenizer = new StandardTokenizer();
                 TokenStream stream = new LowerCaseFilter(tokenizer);
-                stream = new ASCIIFoldingFilter(stream);
+                if (!field.endsWith("_exact") && !field.equals("spell_context")) stream = new ASCIIFoldingFilter(stream);
+                if (field.equals("spell_context")) {
+                    ShingleFilter shingles = new ShingleFilter(stream, 2, 2);
+                    shingles.setOutputUnigrams(false);
+                    stream = shingles;
+                }
                 return new TokenStreamComponents(tokenizer, stream);
             }
+            public int getPositionIncrementGap(String field) { return 100; }
         };
         Analyzer words = new Analyzer() {
             protected TokenStreamComponents createComponents(String field) {
@@ -89,8 +97,9 @@ public class HustSearch {
                 return new TokenStreamComponents(tokenizer,
                     new ASCIIFoldingFilter(new LowerCaseFilter(tokenizer)));
             }
+            public int getPositionIncrementGap(String field) { return 100; }
         };
-        return new PerFieldAnalyzerWrapper(syllables, Map.of("title_words", words, "content_words", words));
+        return new PerFieldAnalyzerWrapper(syllables, Map.of("title_words", words, "content_words", words, "desc_words", words));
     }
 
     static String nfc(String s) { return Normalizer.normalize(s, Normalizer.Form.NFC); }
@@ -171,6 +180,7 @@ public class HustSearch {
             segmenter = new VietnameseSegmenter();
         Map<String,Object> report = new LinkedHashMap<>();
         long[] counts = new long[6]; // read, indexed, duplicate URL, invalid, blank, limited word boost
+        long[] introductionCounts = new long[3]; // with desc, link-only, nonblank body
         Set<String> urls = new HashSet<>(), contentHashes = new HashSet<>(), searchGroups = new HashSet<>();
         Map<String,Integer> hosts = new TreeMap<>();
         Files.createDirectories(output);
@@ -202,9 +212,10 @@ public class HustSearch {
                         counts[3]++; return;
                     }
                     String content = nfc(value(r, "content"));
-                    if (content.isEmpty()) { counts[4]++; return; }
-                    if (!urls.add(url)) { counts[2]++; return; }
+                    String desc = nfc(value(r, "desc"));
                     String title = nfc(value(r, "title"));
+                    if (content.isEmpty() && desc.isEmpty()) { counts[4]++; return; }
+                    if (!urls.add(url)) { counts[2]++; return; }
                     String id = hash(url);
                     Document document = new Document();
                     document.add(new StringField("id", id, Field.Store.YES));
@@ -212,7 +223,26 @@ public class HustSearch {
                     document.add(new StringField("domain", host, Field.Store.YES));
                     document.add(new TextField("title", title, Field.Store.YES));
                     document.add(new TextField("content", content, Field.Store.YES));
-                    String duplicateKey = duplicateKey(content);
+                    document.add(new StoredField("desc_display", desc));
+                    List<String> introductions = new ArrayList<>();
+                    JsonNode parts = r.path("desc_parts");
+                    if (parts.isArray()) for (JsonNode part : parts) {
+                        if (!part.asText().isBlank()) introductions.add(nfc(part.asText()));
+                    }
+                    else if (!desc.isEmpty()) introductions.addAll(Arrays.asList(desc.split("\\R+")));
+                    document.add(new TextField("title_exact", title, Field.Store.NO));
+                    document.add(new TextField("content_exact", content, Field.Store.NO));
+                    for (String introduction : introductions) {
+                        document.add(new TextField("desc", introduction, Field.Store.NO));
+                        document.add(new TextField("desc_exact", introduction, Field.Store.NO));
+                        document.add(new TextField("spell_context", introduction, Field.Store.NO));
+                    }
+                    document.add(new TextField("spell_context", title, Field.Store.NO));
+                    document.add(new TextField("spell_context", content, Field.Store.NO));
+                    document.add(new StoredField("link_only", r.path("link_only").asBoolean() ? "true" : "false"));
+                    if (!desc.isEmpty()) introductionCounts[0]++;
+                    if (r.path("link_only").asBoolean()) introductionCounts[1]++;
+                    String duplicateKey = content.isEmpty() ? "url:" + id : duplicateKey(content);
                     document.add(new StringField("duplicate_key", duplicateKey, Field.Store.YES));
                     document.add(new SortedDocValuesField("duplicate_key", new BytesRef(duplicateKey)));
                     document.add(new NumericDocValuesField("source_quality", sourceQuality(uri, url)));
@@ -226,6 +256,14 @@ public class HustSearch {
                         Path cache = output.resolve("nlp-cache");
                         document.add(new TextField("title_words", segmentedCached(title, cache), Field.Store.NO));
                         document.add(new TextField("content_words", segmentedCached(content.substring(0, end), cache), Field.Store.NO));
+                        int remaining = WORD_BOOST_CHARS;
+                        for (String introduction : introductions) {
+                            if (remaining <= 0) break;
+                            String part = introduction.substring(0, Math.min(introduction.length(), remaining));
+                            if (!part.isEmpty() && Character.isHighSurrogate(part.charAt(part.length() - 1))) part = part.substring(0, part.length() - 1);
+                            document.add(new TextField("desc_words", segmentedCached(part, cache), Field.Store.NO));
+                            remaining -= part.length();
+                        }
                     }
                     String published = value(r, "published_at");
                     document.add(new StoredField("published_at", published));
@@ -233,7 +271,10 @@ public class HustSearch {
                     if (fileType.isEmpty()) fileType = uri.getPath() != null && uri.getPath().toLowerCase(Locale.ROOT).endsWith(".pdf") ? "pdf" : "html";
                     document.add(new StringField("file_type", fileType, Field.Store.YES));
                     writer.addDocument(document);
-                    contentHashes.add(hash(content));
+                    if (!content.isEmpty()) {
+                        contentHashes.add(hash(content));
+                        introductionCounts[2]++;
+                    }
                     hosts.merge(host, 1, Integer::sum);
                     counts[1]++;
                     Map<String,Object> item = new LinkedHashMap<>();
@@ -251,19 +292,23 @@ public class HustSearch {
                 report.put("duplicate_final_urls_skipped", counts[2]);
                 report.put("invalid_or_out_of_scope_skipped", counts[3]);
                 report.put("blank_content_skipped", counts[4]);
+                report.put("documents_with_desc", introductionCounts[0]);
+                report.put("link_only_documents", introductionCounts[1]);
                 report.put("unique_contents", contentHashes.size());
-                report.put("content_duplicates_retained", counts[1] - contentHashes.size());
+                report.put("content_duplicates_retained", introductionCounts[2] - contentHashes.size());
                 report.put("unique_search_results", searchGroups.size());
                 report.put("search_duplicates_grouped", counts[1] - searchGroups.size());
                 report.put("result_deduplication", "normalized full content; collapse after filters, before pagination/export");
                 report.put("domains", hosts);
                 report.put("analyzer", "NFC -> StandardTokenizer -> LowerCaseFilter -> ASCIIFoldingFilter");
                 report.put("word_segmentation", segmenter == null ? "not_applied; Vietnamese syllable/token analysis" : "vncorenlp; syllable fields with segmented-word ranking boost");
-                report.put("schema_version", 3);
+                report.put("schema_version", 5);
                 report.put("segmented_boost_max_chars", WORD_BOOST_CHARS);
                 report.put("documents_with_limited_word_boost", counts[5]);
                 report.put("segmented_analyzer", segmenter == null ? "not_applied" : "VnCoreNLP wseg -> WhitespaceTokenizer -> LowerCaseFilter -> ASCIIFoldingFilter");
-                report.put("ranking", "BM25; title boost 3, content boost 1" + (segmenter == null ? "" : "; segmented query boost 0.4"));
+                report.put("ranking", "BM25; title boost 3, content boost 1, desc boost 0.5; in-order adjacent phrase boost 2" + (segmenter == null ? "" : "; segmented query boost 0.4"));
+                report.put("accent_ranking", "accented terms boost 1.5, accented phrase boost 2; unaccented retrieval retained");
+                report.put("spelling", "corpus unigram/bigram evidence; conservative suggestions, no automatic replacement");
                 writer.setLiveCommitData(Collections.singletonMap("report", JSON.writeValueAsString(report)).entrySet());
                 writer.commit();
             }
@@ -281,7 +326,7 @@ public class HustSearch {
         try (DirectoryReader reader = DirectoryReader.open(directory)) {
             stats.put("num_docs", reader.numDocs());
             Map<String,Object> fields = new LinkedHashMap<>();
-            for (String name : Arrays.asList("title", "content", "title_words", "content_words")) {
+            for (String name : Arrays.asList("title", "content", "desc", "title_words", "content_words", "desc_words", "title_exact", "content_exact", "desc_exact", "spell_context")) {
                 Terms terms = MultiTerms.getTerms(reader, name);
                 Map<String,Object> item = new LinkedHashMap<>();
                 long unique = terms == null ? 0 : terms.size();
@@ -304,7 +349,7 @@ public class HustSearch {
         try (DirectoryReader reader = DirectoryReader.open(directory);
              BufferedWriter out = Files.newBufferedWriter(path, StandardCharsets.UTF_8)) {
             out.write("\ufefffield,term,document_frequency,total_term_frequency\n");
-            for (String field : Arrays.asList("title", "content", "title_words", "content_words")) {
+            for (String field : Arrays.asList("title", "content", "desc", "title_words", "content_words", "desc_words")) {
                 Terms terms = MultiTerms.getTerms(reader, field);
                 if (terms == null) continue;
                 TermsEnum iterator = terms.iterator(); BytesRef term;
@@ -339,21 +384,70 @@ public class HustSearch {
             + (end < content.length() ? "…" : "");
     }
     static Query query(String text, Analyzer analysis, boolean syntax, String mode) throws Exception {
-        MultiFieldQueryParser parser = new MultiFieldQueryParser(new String[]{"title", "content"},
-            analysis, Map.of("title", 3f, "content", 1f));
+        return query(text, analysis, syntax, mode, null);
+    }
+    /**
+     * accentHint: for a query typed without accents, its accented form restored
+     * from collection evidence (ContextSpelling.restoreAccents), e.g. "hong hoc" ->
+     * "hỏng hóc". It only adds the accent-exact ranking boosts; matching still uses
+     * the text as typed, so no result is lost.
+     */
+    static Query query(String text, Analyzer analysis, boolean syntax, String mode, String accentHint) throws Exception {
+        text = nfc(text).replace('“', '"').replace('”', '"');
+        if (!syntax && text.indexOf('"') >= 0) {
+            if (text.chars().filter(c -> c == '"').count() % 2 != 0)
+                throw new IllegalArgumentException("Thiếu dấu ngoặc kép đóng cụm từ.");
+            BooleanQuery.Builder clauses = new BooleanQuery.Builder();
+            Matcher chunks = Pattern.compile("\"([^\"]*)\"|([^\"]+)").matcher(text);
+            while (chunks.find()) {
+                String chunk = chunks.group(1) != null ? chunks.group(1) : chunks.group(2);
+                if (chunk.isBlank()) continue;
+                clauses.add(query(chunk.strip(), analysis, false, chunks.group(1) != null ? "phrase" : mode),
+                    mode.equals("any") ? BooleanClause.Occur.SHOULD : BooleanClause.Occur.MUST);
+            }
+            return clauses.build();
+        }
+        MultiFieldQueryParser parser = new MultiFieldQueryParser(new String[]{"title", "content", "desc"},
+            analysis, Map.of("title", 3f, "content", 1f, "desc", .5f));
         parser.setDefaultOperator(mode.equals("any") ? QueryParser.Operator.OR : QueryParser.Operator.AND);
         String escaped = QueryParser.escape(nfc(text));
         Query base = parser.parse(syntax ? nfc(text) : mode.equals("phrase") ? "\"" + escaped + "\"" : escaped);
         // Keep the syllable query mandatory: unaccented queries must still match,
         // even when segmentation differs from the accented source document.
-        if (segmenter == null || syntax || mode.equals("phrase")) return base;
-        MultiFieldQueryParser words = new MultiFieldQueryParser(new String[]{"title_words", "content_words"},
-            analysis, Map.of("title_words", 3f, "content_words", 1f));
+        // With a confident accent hint, the accent-neutral match still decides which
+        // documents match, but weighs less in the ranking than the accented form:
+        // otherwise "Hồng" in a short title outranks "hỏng hóc" in a long document.
+        boolean hinted = accentHint != null && !syntax
+            && ContextSpelling.fold(text).equals(text.toLowerCase(Locale.ROOT));
+        BooleanQuery.Builder ranked = new BooleanQuery.Builder()
+            .add(hinted ? new BoostQuery(base, ACCENT_HINT_NEUTRAL_WEIGHT) : base, BooleanClause.Occur.MUST);
+        // Words adjacent and in the typed order rank higher, with or without accents:
+        // "hoc sinh" prefers "học sinh" over "Sinh học".
+        if (!syntax && !mode.equals("phrase") && Arrays.stream(NON_WORD.split(text.strip())).filter(t -> !t.isEmpty()).count() > 1)
+            ranked.add(new BoostQuery(parser.parse("\"" + escaped + "\""), 2f), BooleanClause.Occur.SHOULD);
+        boolean accented = !ContextSpelling.fold(text).equals(text.toLowerCase(Locale.ROOT));
+        if (!syntax && (accented || accentHint != null)) {
+            String accentEscaped = accented ? escaped : QueryParser.escape(nfc(accentHint));
+            MultiFieldQueryParser exact = new MultiFieldQueryParser(new String[]{"title_exact", "content_exact", "desc_exact"},
+                analysis, Map.of("title_exact", 3f, "content_exact", 1f, "desc_exact", .5f));
+            exact.setDefaultOperator(QueryParser.Operator.AND);
+            ranked.add(new BoostQuery(exact.parse(mode.equals("phrase") ? "\"" + accentEscaped + "\"" : accentEscaped), 1.5f), BooleanClause.Occur.SHOULD);
+            if (!mode.equals("phrase")) ranked.add(new BoostQuery(exact.parse("\"" + accentEscaped + "\""), 2f), BooleanClause.Occur.SHOULD);
+        }
+        if (segmenter == null || syntax || mode.equals("phrase")) return ranked.build();
+        MultiFieldQueryParser words = new MultiFieldQueryParser(new String[]{"title_words", "content_words", "desc_words"},
+            analysis, Map.of("title_words", 3f, "content_words", 1f, "desc_words", .5f));
         words.setDefaultOperator(QueryParser.Operator.AND);
         Query extra = words.parse(QueryParser.escape(segmenter.segment(text)));
-        return new BooleanQuery.Builder().add(base, BooleanClause.Occur.MUST)
-            .add(new BoostQuery(extra, .4f), BooleanClause.Occur.SHOULD).build();
+        return ranked.add(new BoostQuery(extra, .4f), BooleanClause.Occur.SHOULD).build();
     }
+    static String suggestion(IndexSearcher searcher, String text, Analyzer analysis) throws Exception {
+        return ContextSpelling.suggest(searcher, text, analysis, "", "all");
+    }
+    static String storedDescription(Document document) {
+        return Optional.ofNullable(document.get("desc_display")).orElse(Optional.ofNullable(document.get("desc")).orElse(""));
+    }
+
     static void search(Map<String,String> opts) throws Exception {
         String text = opts.getOrDefault("--query", "").trim();
         if (text.isEmpty()) throw new IllegalArgumentException("--query must not be empty");
@@ -366,12 +460,14 @@ public class HustSearch {
              DirectoryReader reader = DirectoryReader.open(directory)) {
             if (reader.getIndexCommit().getUserData().getOrDefault("report", "").contains("vncorenlp"))
                 segmenter = new VietnameseSegmenter();
-            Query query = query(text, analysis, opts.containsKey("--syntax"), "all");
+            IndexSearcher searcher = new IndexSearcher(reader);
+            searcher.setSimilarity(new BM25Similarity());
+            boolean syntax = opts.containsKey("--syntax");
+            String accentHint = syntax ? null : ContextSpelling.restoreAccents(searcher, text, analysis, domain, "all");
+            Query query = query(text, analysis, syntax, "all", accentHint);
             if (!domain.isEmpty()) query = new BooleanQuery.Builder()
                 .add(query, BooleanClause.Occur.MUST)
                 .add(new TermQuery(new Term("domain", domain)), BooleanClause.Occur.FILTER).build();
-            IndexSearcher searcher = new IndexSearcher(reader);
-            searcher.setSimilarity(new BM25Similarity());
             DistinctResults grouped = DistinctResults.collect(searcher, query);
             int total = grouped.groups.size();
             List<Map<String,Object>> results = new ArrayList<>();
@@ -382,7 +478,8 @@ public class HustSearch {
                 item.put("duplicate_count", hit.copies); item.put("dedup_key", hit.key);
                 for (String field : Arrays.asList("id", "title", "url", "domain", "published_at", "file_type"))
                     item.put(field, d.get(field));
-                item.put("snippet", snippet(d.get("content"), text, analysis));
+                item.put("desc", storedDescription(d));
+                item.put("snippet", snippet(d.get("content") + "\n" + storedDescription(d), text, analysis));
                 results.add(item);
             }
             Map<String,Object> response = new LinkedHashMap<>();
@@ -392,6 +489,9 @@ public class HustSearch {
             response.put("duplicates_hidden", grouped.matchedDocuments - total);
             response.put("index_documents", reader.numDocs());
             response.put("created_at", Instant.now().toString()); response.put("results", results);
+            response.put("ranked_with_accents", accentHint);
+            String corrected = syntax ? null : ContextSpelling.correct(searcher, text, analysis, domain, "all");
+            response.put("suggestion", corrected != null ? corrected : accentHint);
             writeJson(output, response);
             Path csvPath = output.resolveSibling(output.getFileName().toString().replaceFirst("(?i)\\.json$", "") + ".csv");
             try (BufferedWriter out = Files.newBufferedWriter(csvPath, StandardCharsets.UTF_8)) {

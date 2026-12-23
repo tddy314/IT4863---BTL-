@@ -155,6 +155,12 @@ def build(data, segmentation):
     source = data / 'documents.jsonl'
     if not source.exists():
         raise RuntimeError('No documents.jsonl. Crawl/export your dataset first.')
+    enriched = data / 'hust-news-v1'
+    link_args = ['-m', 'hust_collect.link_enrichment', '--input', source, '--output', enriched]
+    if (data / 'crawl.sqlite3').is_file():
+        link_args += ['--crawl-db', data / 'crawl.sqlite3']
+    run(*link_args)
+    source = enriched / 'documents.jsonl'
     run('scripts/lucene.py', 'index', '--input', source,
         '--index', data / 'lucene-index', '--output', data / 'search-output',
         '--segmentation', segmentation)

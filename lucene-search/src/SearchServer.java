@@ -19,11 +19,21 @@ final class SearchServer implements AutoCloseable {
     final SearcherManager manager;
     final Analyzer analyzer = HustSearch.analyzer();
     final Path web;
+    final Path index;
     volatile long refreshed;
     volatile boolean nlpLoaded;
+    // Keyword suggestions are built from the index in the background and rebuilt
+    // after a new commit; searches never wait for them.
+    final ScheduledExecutorService keywordBuilder = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "keyword-suggester"); t.setDaemon(true); return t;
+    });
+    volatile KeywordSuggester keywords;
+    long keywordsVersion = -1;
+    boolean keywordsBuilding;
 
     SearchServer(Path index, Path web) throws Exception {
         this.web = web.toAbsolutePath().normalize();
+        this.index = index.toAbsolutePath().normalize();
         directory = FSDirectory.open(index);
         if (!DirectoryReader.indexExists(directory)) {
             directory.close();
@@ -37,7 +47,52 @@ final class SearchServer implements AutoCloseable {
             }
         });
         IndexSearcher searcher = acquire();
-        try { ensureNlp(searcher); } finally { manager.release(searcher); }
+        try { ensureNlp(searcher); refreshKeywords(searcher); } finally { manager.release(searcher); }
+    }
+
+    synchronized void refreshKeywords(IndexSearcher current) {
+        long version = ((DirectoryReader) current.getIndexReader()).getVersion();
+        if (version == keywordsVersion || keywordsBuilding) return;
+        keywordsBuilding = true;
+        keywordBuilder.execute(() -> {
+            long built = version;
+            KeywordSuggester fresh = null;
+            try {
+                IndexSearcher searcher = manager.acquire();
+                try {
+                    built = ((DirectoryReader) searcher.getIndexReader()).getVersion();
+                    long start = System.nanoTime();
+                    // Reuse the word segmentation cache written when the index was built.
+                    Path cache = index.getParent() == null ? null : index.getParent().resolve("search-output").resolve("nlp-cache");
+                    fresh = new KeywordSuggester(searcher, HustSearch.segmenter, cache != null && Files.isDirectory(cache) ? cache : null);
+                    System.out.println("Keyword suggestions: " + fresh.candidates + " phrases in "
+                        + Math.round((System.nanoTime() - start) / 1e6) + " ms");
+                } finally { manager.release(searcher); }
+                KeywordSuggester old = keywords;
+                keywords = fresh;
+                // Requests still using the old suggester finish before it is closed.
+                if (old != null) keywordBuilder.schedule(() -> { try { old.close(); } catch (IOException ignored) {} }, 30, TimeUnit.SECONDS);
+            } catch (Exception ex) {
+                ex.printStackTrace(System.err);
+            } finally {
+                synchronized (this) { keywordsVersion = built; keywordsBuilding = false; }
+            }
+        });
+    }
+
+    Map<String,Object> suggest(IndexSearcher searcher, Map<String,String> p) throws IOException {
+        String text = p.getOrDefault("q", "").strip();
+        if (text.length() > 100) throw new IllegalArgumentException("Gợi ý chỉ nhận tối đa 100 ký tự.");
+        int size = number(p, "size", 8, 10);
+        refreshKeywords(searcher);
+        KeywordSuggester current = keywords;
+        // Quoted phrases are searched literally; no completion inside quotes.
+        boolean skip = current == null || text.codePointCount(0, text.length()) < 2 || text.matches(".*[\"“”].*");
+        Map<String,Object> response = new LinkedHashMap<>();
+        response.put("query", text);
+        response.put("suggestions", skip ? List.of() : current.lookup(text, size));
+        response.put("ready", current != null);
+        return response;
     }
 
     synchronized void ensureNlp(IndexSearcher searcher) throws Exception {
@@ -109,7 +164,10 @@ final class SearchServer implements AutoCloseable {
         if (!Set.of("all", "html", "pdf", "other").contains(type))
             throw new IllegalArgumentException("Loại tài liệu không hợp lệ.");
         ensureNlp(searcher);
-        Query base = HustSearch.query(text, analyzer, false, mode);
+        // Unaccented query with a confident accented form ("hong hoc" -> "hỏng hóc"):
+        // rank as if typed with accents, still matching every unaccented result.
+        String accentHint = ContextSpelling.restoreAccents(searcher, text, analyzer, host, type);
+        Query base = HustSearch.query(text, analyzer, false, mode, accentHint);
         BooleanQuery.Builder filtered = new BooleanQuery.Builder().add(base, BooleanClause.Occur.MUST);
         if (!host.isEmpty()) filtered.add(new TermQuery(new Term("domain", host)), BooleanClause.Occur.FILTER);
         if (!type.equals("all")) {
@@ -130,7 +188,7 @@ final class SearchServer implements AutoCloseable {
                 Map<String,Object> item = document(d, false);
                 item.put("rank", i + 1); item.put("score", hit.score);
                 item.put("duplicate_count", hit.copies); item.put("dedup_key", hit.key);
-                item.put("snippet", HustSearch.snippet(d.get("content"), text, analyzer));
+                item.put("snippet", HustSearch.snippet(d.get("content") + "\n" + HustSearch.storedDescription(d), text, analyzer));
                 results.add(item);
             }
         }
@@ -141,6 +199,15 @@ final class SearchServer implements AutoCloseable {
         response.put("page", page); response.put("size", size);
         response.put("pages", (total + size - 1) / size);
         response.put("results", results);
+        response.put("ranked_with_accents", accentHint);
+        String corrected = !mode.equals("phrase") ? ContextSpelling.correct(searcher, text, analyzer, host, type) : null;
+        String suggestion = corrected != null ? corrected : mode.equals("phrase") ? null : accentHint;
+        response.put("suggestion", suggestion);
+        // "accent": same words with accents restored; "spelling": a correction.
+        // "accent": the query was typed without accents and the suggestion only adds
+        // them; anything else (wrong letters, wrong accents) is a spelling correction.
+        response.put("suggestion_type", suggestion == null ? null
+            : suggestion.equals(accentHint) && corrected == null ? "accent" : "spelling");
         response.put("elapsed_ms", Math.round((System.nanoTime() - start) / 1e6));
         response.put("export_limit", 1000);
         response.put("export_truncated", export && total > size);
@@ -151,10 +218,14 @@ final class SearchServer implements AutoCloseable {
         Map<String,Object> item = new LinkedHashMap<>();
         for (String field : List.of("id", "title", "url", "domain", "published_at", "file_type"))
             item.put(field, Optional.ofNullable(d.get(field)).orElse(""));
+        item.put("link_only", "true".equals(d.get("link_only")));
         if (full) {
             String content = Optional.ofNullable(d.get("content")).orElse("");
             item.put("content", content.substring(0, Math.min(content.length(), 200000)));
             item.put("truncated", content.length() > 200000);
+            String desc = HustSearch.storedDescription(d);
+            item.put("desc", desc.substring(0, Math.min(desc.length(), 200000)));
+            item.put("desc_truncated", desc.length() > 200000);
         }
         return item;
     }
@@ -193,6 +264,7 @@ final class SearchServer implements AutoCloseable {
                         case "/api/health": json(e, 200, Map.of("status", "ok", "documents", searcher.getIndexReader().numDocs())); break;
                         case "/api/stats": json(e, 200, stats(searcher)); break;
                         case "/api/search": json(e, 200, search(searcher, p, false)); break;
+                        case "/api/suggest": json(e, 200, suggest(searcher, p)); break;
                         case "/api/export": {
                             String format = p.getOrDefault("format", "json");
                             if (!Set.of("csv", "json").contains(format)) throw new IllegalArgumentException("Định dạng không hợp lệ.");
@@ -239,7 +311,11 @@ final class SearchServer implements AutoCloseable {
         } finally { e.close(); }
     }
 
-    public void close() throws IOException { manager.close(); analyzer.close(); directory.close(); }
+    public void close() throws IOException {
+        keywordBuilder.shutdownNow();
+        if (keywords != null) keywords.close();
+        manager.close(); analyzer.close(); directory.close();
+    }
 
     static void serve(Map<String,String> opts) throws Exception {
         int port = number(opts, "--port", 8080, 65535);

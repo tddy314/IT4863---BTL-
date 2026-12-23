@@ -4,8 +4,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hust_collect.__main__ import Crawler, FetchError, Store, canonical_url, export_data, parser, seed_reference
-from hust_collect.processing import extract_html, fold_text, outgoing_links, sitemap_links, tree_for
+from hust_collect.__main__ import Crawler, FetchError, Store, canonical_url, collect_descriptions, export_data, parser, seed_reference
+from hust_collect.processing import (extract_html, extract_description, description_from_metadata,
+                                     pdf_metadata, fold_text, outgoing_links, sitemap_links, tree_for)
 
 
 def article(text='Thông báo học bổng dành cho sinh viên. ' * 12, links=''):
@@ -122,6 +123,92 @@ class CollectorTests(unittest.TestCase):
     def test_listing_is_not_article(self):
         listing = ('<main><h1>Danh mục</h1>' + '<a href="/a">Tin tuyển sinh mới nhất</a>' * 50 + '</main>').encode()
         self.assertIsNone(extract_html(listing, 'https://hust.edu.vn/', {}, 200))
+
+    def test_source_description_priority_unicode_and_no_body_fallback(self):
+        head = ('<meta name=" DESCRIPTION " content="  Mô tả\n học bổng &amp; tuyển sinh.  ">'
+                '<meta name="description" content=" "><meta property="og:description" content="OG khác">'
+                '<meta name="twitter:description" content="Twitter khác">')
+        body = article().replace(b'</head>', head.encode('utf-8') + b'</head>')
+        record = extract_html(body, 'https://hust.edu.vn/a', {}, 200)
+        self.assertEqual(record['description'], 'Mô tả học bổng & tuyển sinh.')
+        self.assertEqual(record['description_source'], 'description')
+        self.assertEqual(record['description_status'], 'found')
+        self.assertEqual(extract_description(article())['description_status'], 'not_provided')
+        self.assertIsNone(extract_html(article(), 'https://hust.edu.vn/a', {}, 200)['description'])
+
+    def test_source_description_og_twitter_jsonld_and_xpath(self):
+        for head, source, expected in [
+            ('<meta property="og:description" content="Mô tả OG">', 'og:description', 'Mô tả OG'),
+            ('<meta name="twitter:description" content="Mô tả Twitter">', 'twitter:description', 'Mô tả Twitter'),
+            ('<script type="application/ld+json">' + json.dumps({'@graph': [
+                {'@type': 'NewsArticle', 'description': 'Mô tả JSON-LD'}]}) + '</script>', 'jsonld:description', 'Mô tả JSON-LD'),
+        ]:
+            with self.subTest(source=source):
+                body = ('<html><head>' + head + '</head><body>Nội dung khác</body></html>').encode()
+                result = extract_description(body)
+                self.assertEqual(result['description'], expected)
+                self.assertEqual(result['description_source'], source)
+        result = extract_description('<p id="summary">Mô tả riêng</p>'.encode(),
+                                     config={'description_xpath': '//*[@id="summary"]'})
+        self.assertEqual(result['description'], 'Mô tả riêng')
+        self.assertEqual(result['description_source'], 'configured_xpath')
+
+    def test_description_from_document_metadata_does_not_use_title_or_keywords(self):
+        result = description_from_metadata({'dc:description': [' ', 'Mô tả tài liệu'], 'title': 'Tiêu đề'})
+        self.assertEqual(result['description'], 'Mô tả tài liệu')
+        self.assertEqual(result['description_source'], 'dc:description')
+        self.assertIsNone(description_from_metadata({'title': 'Tiêu đề', 'dc:subject': 'Từ khóa', 'keywords': 'AI'})['description'])
+        import io
+        from pypdf import PdfWriter
+        writer = PdfWriter()
+        writer.add_blank_page(width=100, height=100)
+        writer.add_metadata({'/Subject': 'Mô tả PDF của tác giả'})
+        output = io.BytesIO()
+        writer.write(output)
+        fields = description_from_metadata(pdf_metadata(output.getvalue()))
+        self.assertEqual(fields['description'], 'Mô tả PDF của tác giả')
+        self.assertEqual(fields['description_source'], '/Subject')
+
+    def test_backfill_descriptions_is_offline_preserves_body_and_exports_best_alias(self):
+        for suffix, with_description in [('a', False), ('b', True), ('missing', False)]:
+            url = 'https://hust.edu.vn/' + suffix
+            self.store.enqueue(url)
+            record = {'title': 'Bài viết', 'content': 'Nội dung thật, không được thay đổi.',
+                      'final_url': 'https://hust.edu.vn/shared' if suffix != 'missing' else url,
+                      'fetched_at': '2026-01-01T00:00:00Z', 'file_type': 'html'}
+            self.store.document(url, record)
+            if suffix != 'missing':
+                body = article()
+                if with_description:
+                    body = body.replace(b'</head>', '<meta name="description" content="Mô tả từ nguồn"></head>'.encode())
+                _, raw_path = self.store.raw(body)
+                self.store.update(url, raw_path=raw_path, mime='text/html')
+        self.store.db.commit()
+        with patch('requests.sessions.Session.request', side_effect=AssertionError('No network')) as request:
+            result = collect_descriptions(self.store)
+        request.assert_not_called()
+        self.assertEqual(result['checked'], 3)
+        self.assertEqual(result['statuses'], {'not_provided': 1, 'found': 1, 'unavailable': 1})
+        for row in self.store.db.execute('SELECT record FROM documents'):
+            record = json.loads(row['record'])
+            self.assertEqual(record['content'], 'Nội dung thật, không được thay đổi.')
+            self.assertEqual(record['fetched_at'], '2026-01-01T00:00:00Z')
+        exported = export_data(self.store)
+        records = json.loads(Path(exported['sample_format_output']).read_text(encoding='utf-8'))
+        shared = next(r for r in records if r['url'].endswith('/shared'))
+        self.assertEqual(shared['description'], 'Mô tả từ nguồn')
+        self.assertEqual(shared['description_source'], 'description')
+        resumed = collect_descriptions(self.store, missing_only=True)
+        self.assertEqual(resumed['checked'], 1)
+        self.assertEqual(resumed['statuses'], {'unavailable': 1})
+
+    def test_description_change_counts_as_document_update(self):
+        url = 'https://hust.edu.vn/a'
+        record = {'title': 'Bài viết', 'content': 'Nội dung không đổi', 'description': 'Mô tả ban đầu',
+                  'description_source': 'description'}
+        self.assertEqual(self.store.document(url, dict(record)), 'new')
+        self.assertEqual(self.store.document(url, dict(record)), 'unchanged')
+        self.assertEqual(self.store.document(url, {**record, 'description': 'Mô tả được cập nhật'}), 'updated')
 
     def test_hust_news_bodyhtml_container_without_paragraphs(self):
         body = ('<html><h1>Thông tin tuyển sinh</h1>'
@@ -249,7 +336,7 @@ class CollectorTests(unittest.TestCase):
                         'text/html', 'https://hust.edu.vn/a')
         result = export_data(self.store)
         exported = json.loads(Path(result['sample_format_output']).read_text(encoding='utf-8'))
-        self.assertEqual(list(exported[0]), ['url', 'title', 'content', 'olinks'])
+        self.assertEqual(list(exported[0]), ['url', 'title', 'description', 'description_source', 'content', 'olinks'])
         self.assertEqual(list(exported[0]['olinks'][0]), ['atext', 'dest', 'etext'])
         self.assertNotEqual(exported[0]['content'], 'OLD CONTENT')
 

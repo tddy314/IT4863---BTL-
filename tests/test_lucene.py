@@ -101,6 +101,29 @@ class LuceneIntegrationTests(unittest.TestCase):
         stats = self.call('stats', '--index', target)
         self.assertEqual(stats['num_docs'], 1)
 
+    def test_description_only_records_are_searchable_and_remain_distinct(self):
+        work = self.work / 'descriptions'
+        work.mkdir(exist_ok=True)
+        source = work / 'documents.jsonl'
+        rows = [
+            {'url': 'https://hust.edu.vn/desc-a', 'title': '', 'content': '',
+             'desc': 'Chương trình học bổng toàn phần', 'link_only': True},
+            {'url': 'https://hust.edu.vn/desc-b', 'title': '', 'content': '',
+             'desc': 'Chương trình học bổng toàn phần', 'link_only': True},
+            {'url': 'https://hust.edu.vn/desc-c', 'title': 'Bài gốc', 'content': 'Nội dung chính',
+             'desc': 'Giới thiệu chương trình học bổng'}]
+        source.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows), encoding='utf-8')
+        report = self.call('index', '--input', source, '--index', work / 'index',
+                           '--output', work / 'output', '--segmentation', 'none')
+        self.assertEqual(report['indexed_documents'], 3)
+        self.assertEqual(report['unique_search_results'], 3)
+        self.assertEqual(report['content_duplicates_retained'], 0)
+        result = self.call('search', '--index', work / 'index', '--query', '"học bổng"',
+                           '--output', work / 'results.json')
+        self.assertEqual(result['total_hits'], 3)
+        self.assertTrue(all('bổng' in r['snippet'] for r in result['results']))
+        self.assertTrue(all(r['desc'] for r in result['results']))
+
     def test_long_document_tail_remains_searchable(self):
         work = self.work / 'long'
         work.mkdir(exist_ok=True)

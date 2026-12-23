@@ -69,7 +69,7 @@ def first(tree, xpath: str) -> str:
     return normalize_text(' '.join(value.itertext()) if hasattr(value, 'itertext') else str(value))
 
 
-def outgoing_links(tree, url: str) -> list[dict]:
+def outgoing_links(tree, url: str, include_context=False) -> list[dict]:
     """Keep link evidence including external destinations; crawl scope is separate.
 
     atext: visible anchor text. etext: visible text of its immediate parent.
@@ -78,6 +78,7 @@ def outgoing_links(tree, url: str) -> list[dict]:
     bases = tree.xpath('//base/@href')
     base = urljoin(url, bases[0]) if bases else url
     links = []
+    parent_text = {}
     for anchor in tree.xpath('//a[@href]'):
         href = anchor.get('href', '').strip()
         if not href:
@@ -92,16 +93,26 @@ def outgoing_links(tree, url: str) -> list[dict]:
         except ValueError:
             continue
         parent = anchor.getparent()
-        links.append({'atext': clean_node(anchor), 'dest': destination,
-                      'etext': clean_node(parent) if parent is not None else clean_node(anchor)})
+        if parent is not None and parent not in parent_text:
+            parent_text[parent] = clean_node(parent)
+        link = {'atext': clean_node(anchor), 'dest': destination,
+                'etext': parent_text[parent] if parent is not None else clean_node(anchor)}
+        if include_context:
+            navigation = any(n.tag in ('nav', 'header', 'footer', 'aside') or
+                             re.search(r'(?:^|[\s_-])(menu|breadcrumb|navigation)(?:$|[\s_-])', n.get('class', ''), re.I)
+                             for n in anchor.iterancestors())
+            link['context'] = 'navigation' if navigation else 'body'
+            link['context_text_usable'] = parent is not None and parent.tag in ('p', 'li', 'figcaption', 'td', 'dd')
+        links.append(link)
     return links
 
 
 def article_metadata(tree) -> dict:
     result = {}
     for meta in tree.xpath('//meta[@content]'):
-        key = (meta.get('property') or meta.get('name') or '').lower()
-        result[key] = meta.get('content')
+        key = (meta.get('property') or meta.get('name') or '').strip().lower()
+        if meta.get('content', '').strip():
+            result[key] = meta.get('content')
     for script in tree.xpath('//script[@type="application/ld+json"]/text()'):
         try:
             nodes = json.loads(script)
@@ -121,7 +132,45 @@ def article_metadata(tree) -> dict:
                 for key in ('headline', 'datePublished', 'author'):
                     if key in node:
                         result[key] = node[key]
+                if isinstance(node.get('description'), str) and node['description'].strip():
+                    result['jsonld:description'] = node['description']
     return result
+
+
+def description_from_metadata(metadata: dict, keys=None) -> dict:
+    """Use an explicit source description, never synthesize it from body/title."""
+    keys = keys or ('dc:description', 'dcterms:abstract', 'description', 'abstract',
+                    'xmp:dc:description', 'xmp:dc:description:x-default',
+                    'pdf:docinfo:subject', '/Subject', 'subject')
+    for key in keys:
+        values = metadata.get(key)
+        for value in values if isinstance(values, list) else [values]:
+            if isinstance(value, str) and normalize_text(value):
+                return {'description': normalize_text(value), 'description_source': key,
+                        'description_status': 'found'}
+    return {'description': None, 'description_source': None, 'description_status': 'not_provided'}
+
+
+def description_from_tree(tree, config=None, metadata=None) -> dict:
+    xpath = (config or {}).get('description_xpath')
+    if xpath:
+        value = first(tree, xpath)
+        if value:
+            return {'description': value, 'description_source': 'configured_xpath',
+                    'description_status': 'found'}
+    return description_from_metadata(article_metadata(tree) if metadata is None else metadata,
+                                     ('description', 'og:description', 'twitter:description', 'jsonld:description'))
+
+
+def extract_description(body: bytes, encoding=None, config=None) -> dict:
+    return description_from_tree(tree_for(body, encoding), config)
+
+
+def pdf_metadata(body: bytes) -> dict:
+    from pypdf import PdfReader
+    reader = PdfReader(io.BytesIO(body))
+    return {str(k): v for k, v in (reader.metadata or {}).items()
+            if isinstance(v, (str, int, float, bool)) or v is None}
 
 
 def extract_html(body: bytes, url: str, config: dict, min_chars: int, encoding=None):
@@ -163,6 +212,7 @@ def extract_html(body: bytes, url: str, config: dict, min_chars: int, encoding=N
     if not title or len(content) < min_chars or not evidence or link_chars / text_len > .55:
         return None
     return {'title': normalize_text(title), 'content': content,
+            **description_from_tree(tree, config, meta),
             'published_at': published or None, 'extraction_method': method,
             'kind': 'article', 'file_type': 'html', 'olinks': outgoing_links(tree, url)}
 
@@ -200,6 +250,8 @@ def extract_document(body: bytes, url: str, mime: str, tika_url: str | None, tim
     elif mime == 'application/pdf' or urlsplit(url).path.lower().endswith('.pdf'):
         from pypdf import PdfReader
         reader = PdfReader(io.BytesIO(body))
+        metadata = {str(k): v for k, v in (reader.metadata or {}).items()
+                    if isinstance(v, (str, int, float, bool)) or v is None}
         content = '\n'.join(page.extract_text() or '' for page in reader.pages)
         method = 'pypdf_fallback'
     elif mime.startswith('text/plain') or urlsplit(url).path.lower().endswith('.txt'):
@@ -215,5 +267,6 @@ def extract_document(body: bytes, url: str, mime: str, tika_url: str | None, tim
         title = title[0] if title else ''
     ext = PurePosixPath(urlsplit(url).path.lower()).suffix.lstrip('.')
     return {'title': normalize_text(str(title)), 'content': content,
+            **description_from_metadata(metadata),
             'published_at': None, 'extraction_method': method, 'kind': 'document',
             'file_type': ext or mime, 'metadata': metadata, 'olinks': []}

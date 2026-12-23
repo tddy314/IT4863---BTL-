@@ -3,7 +3,7 @@
 ## Ứng dụng hoàn chỉnh: HUST Search
 
 Giao diện tiếng Việt tối giản, dùng được trên máy tính và điện thoại. Có tìm kiếm
-có dấu/không dấu, tô từ khóa, lọc website và HTML/PDF/tài liệu khác, khớp tất cả từ,
+có dấu/không dấu, gợi ý từ khóa khi gõ, gợi ý sửa chính tả, tô từ khóa, lọc website và HTML/PDF/tài liệu khác, khớp tất cả từ,
 ít nhất một từ hoặc đúng cụm từ; phân trang, đọc văn bản trong cửa sổ xem trước,
 mở website gốc và tải kết quả JSON/CSV. Trạng thái URL được giữ khi tải lại/chia sẻ.
 
@@ -24,7 +24,8 @@ Chỉ lắng nghe trên máy cục bộ; Ctrl+C để dừng.
 ```powershell
 python -m pip install -r requirements.txt
 python scripts/app.py setup
-# Tải JAR Lucene, VnCoreNLP 1.2 + mô hình wseg, Tika standalone 3.4.0.
+# Tải JAR Lucene (gồm lucene-suggest), VnCoreNLP 1.2 + mô hình wseg, Tika standalone 3.4.0.
+# Máy đã setup trước đây cũng cần chạy lại lệnh này một lần để tải lucene-suggest.
 # Chỉ setup cần Internet; các thư viện/mô hình nằm trong .tools/ (bỏ qua Git).
 
 # Nếu đã có data/hust/crawl.sqlite3 và các tệp raw:
@@ -74,15 +75,118 @@ cập nhật thống kê khi tải lại. Chỉ mục cũ vẫn được phục 
 nếu xây lỗi trước commit thì giữ commit cũ. Tệp JSON/CSV báo cáo xuất sau commit,
 do đó lỗi xuất báo cáo không đồng nghĩa commit chỉ mục thất bại.
 
+### Bộ thu thập Scrapy
+
+`scrapy_crawler/` là bản thu thập dùng Scrapy, tái sử dụng `hust_collect`
+(chuẩn hóa URL, bóc tách lxml/Tika, `Store` SQLite, `export_data`) nên đầu ra có
+cùng định dạng `crawl.sqlite3`, `raw/`, `documents.jsonl`, đi tiếp vào link
+enrichment và Lucene như bình thường. Bộ dữ liệu trong `data/hust` được thu thập
+bằng crawler `hust_collect`; bản Scrapy mặc định ghi vào `data/scrapy`.
+
+```powershell
+cd scrapy_crawler
+scrapy crawl hust                                   # theo seeds.txt
+scrapy crawl hust -s HUST_MAX_PAGES=1000 -s HUST_TIKA_URL=http://127.0.0.1:9998
+scrapy crawl hust -a force=1                        # bỏ qua lịch kiểm tra lại
+```
+
+Scrapy lo robots.txt, AutoThrottle, chống trùng URL, retry/redirect, giới hạn độ sâu.
+`ConditionalGetMiddleware` gửi `If-None-Match`/`If-Modified-Since` từ SQLite, giúp cập
+nhật định kỳ. URL chưa đến hạn (`HUST_REVISIT_HOURS`) hoặc trả 304 được phục vụ từ bản
+đã lưu trong `raw/`, không tải lại: spider vẫn đọc liên kết của trang chủ/danh mục để
+tìm bài mới như `hust_collect`, nhưng không lưu hay bóc tách lại, và không tính vào
+ngân sách `HUST_MAX_PAGES`/`HUST_PER_DOMAIN`.
+
+### Liên kết ngược và nội dung giới thiệu
+
+`python scripts/app.py index` tự xử lý liên kết trước khi xây chỉ mục. Có thể chạy
+riêng bước offline này (không HTTP, không bật server):
+
+```powershell
+python -m hust_collect.link_enrichment --input data/hust/documents.jsonl --output data/hust/hust-news-v1 --crawl-db data/hust/crawl.sqlite3
+```
+
+Đầu ra `data/hust/hust-news-v1/` gồm `documents.jsonl`, `all_extracted_results.json`
+và `link_report.json`, `link_sources.jsonl`. Dữ liệu crawl gốc được giữ nguyên. Với mỗi A → B trong
+`olinks`, bản ghi B nhận `blink` gồm `source_url`, `text`, `text_source` và trường
+`desc` tổng hợp văn bản duy nhất, `desc_parts` giữ từng lời giới thiệu riêng. Ưu tiên
+`atext`, dùng `etext` khi anchor rỗng hoặc anchor chung chung có ngữ cảnh cục bộ rõ.
+Mỗi backlink có nhãn `quality`: `useful`, `empty`, `generic`, `navigation`; vẫn giữ
+bằng chứng đầy đủ nhưng chỉ `useful` đi vào `desc`. Không dùng cả khối trang làm
+ngữ cảnh thay thế cho “Xem thêm”. Khi có `--crawl-db`, xử lý thêm HTML đã lưu có
+HTTP thành công, kể cả trang danh mục không được nhận là bài viết; không tải Web.
+Từng lời giới thiệu được lập chỉ mục như giá trị riêng với khoảng cách vị trí 100,
+ngăn cụm từ khớp giả qua ranh giới hai backlink.
+Nếu chưa có B, tạo bản ghi `link_only: true`, `title/content` rỗng; vẫn có thể tìm
+B bằng `desc`. B có backlink rỗng vẫn được xuất nhưng không vào chỉ mục nếu cả
+nội dung chính và giới thiệu đều rỗng. `description` metadata là trường riêng,
+không được dùng thay thế `desc`.
+
+Chỉ tạo bản ghi cho HTTP(S) thuộc `hust.edu.vn` và miền con. Outlink ra ngoài vẫn
+được giữ trong dữ liệu gốc. Chuẩn hóa hostname/cổng mặc định, bỏ fragment và tham
+số tracking, gộp alias chuyển hướng đã biết, bỏ tự liên kết và bằng chứng trùng
+theo trang nguồn/đích/văn bản. Không suy đoán hai URL HTTP/HTTPS là một trang nếu
+chưa có bằng chứng chuyển hướng. Backlink chỉ phản ánh các trang nguồn đã thu thập.
+
+Ô tìm kiếm nhận `"học bổng"`, `“học bổng”` hoặc `"học bổng" sinh viên`; dấu ngoặc kép yêu cầu
+đúng thứ tự token liên tiếp trong một trường, vẫn không phân biệt hoa/thường và
+dấu tiếng Việt. Thiếu ngoặc đóng trả lỗi; không diễn giải toán tử Lucene tùy ý
+trong giao diện. Gợi ý chính tả xét từ vựng giữ dấu và tần suất cặp từ liền kề trong
+trường `spell_context`, kể cả khi truy vấn gốc vẫn có kết quả (như `sinh ven`).
+Ứng viên sửa được phạt theo khoảng cách chỉnh sửa và chỉ hiện nếu điểm bằng chứng
+cao hơn truy vấn gốc ít nhất 1,8; đây là ngưỡng mặc định đã kiểm thử chức năng,
+chưa phải ngưỡng tối ưu trên tập đánh giá độ liên quan. Giữ nguyên cụm đúng dấu có
+ít nhất 5 tài liệu hỗ trợ; nếu cụm gốc có ít bằng chứng, cụm đề xuất cần tần suất
+nguyên cụm cao ít nhất 3 lần. Từ đơn không có trong từ vựng chỉ được gợi ý khi ứng
+viên có ít nhất 3 tài liệu hỗ trợ. Không sửa số/năm hay mã có chữ số. Gợi ý phải tìm được tài liệu
+chứa nguyên cụm gợi ý trong đúng bộ lọc website/loại đang chọn, không tự thay truy vấn, không sửa cụm trong
+ngoặc kép; giới hạn 12 token và 200 ứng viên mỗi trường/từ, 8 lựa chọn sửa mỗi token
+và 12 chuỗi ứng viên. Gợi ý dựa trên dữ liệu hiện có, không bảo đảm đúng ý người dùng
+hay sửa được mọi lỗi.
+
+Nếu không có lỗi chính tả nhưng truy vấn gõ hoàn toàn không dấu (tối đa 6 từ), hệ thống
+gợi ý dạng có dấu: `hoc sinh` → “Tìm với từ khóa có dấu: học sinh” (`suggestion_type:
+"accent"`; sửa lỗi chính tả là `"spelling"`). Mỗi từ chỉ nhận các dạng có dấu xuất hiện
+trong kho; chọn chuỗi có bằng chứng tần suất từ/cặp từ mạnh nhất. Chỉ hiện khi mọi cặp từ
+liền kề xuất hiện trong ít nhất 3 tài liệu, hoặc với một từ, dạng phổ biến nhất có ít nhất
+5 tài liệu và gấp 3 lần dạng đứng sau; truy vấn mơ hồ không được gợi ý.
+
+Dạng có dấu khôi phục được cũng dùng để xếp hạng (`ranked_with_accents` trong API):
+truy vấn không dấu được cộng điểm khớp đúng dấu như khi gõ có dấu, còn phần khớp không
+dấu chỉ giữ trọng số 0,25. Tập kết quả không đổi (vẫn tìm theo chữ đã gõ), chỉ thứ tự
+thay đổi: `hong hoc` xếp các tài liệu “hỏng hóc” trên các trang tên “Hồng” có chữ “học”.
+Đây là phỏng đoán theo dữ liệu; người tìm tên “Hồng” + “học” nên gõ có dấu.
+
+### Gợi ý từ khóa khi gõ
+
+Khi gõ từ 2 ký tự, ô tìm kiếm hiện tối đa 8 gợi ý (`/api/suggest`); chọn bằng chuột
+hoặc phím ↑/↓, Enter, Esc. Gợi ý lấy từ chính kho dữ liệu: cụm 1–3 từ (2–6 âm tiết)
+trong tiêu đề, tách từ bằng VnCoreNLP để không cắt giữa từ ghép, cùng văn bản liên kết
+ngắn của trường giới thiệu. Trọng số là số tài liệu khác nội dung chứa cụm; chỉ giữ cụm
+có ít nhất 3 tài liệu và bỏ cụm mở đầu/kết thúc bằng hư từ. Lucene `BlendedInfixSuggester`
+(module `lucene-suggest`) khớp mọi từ đã gõ, từ cuối theo tiền tố, ở bất kỳ vị trí nào
+của cụm, ưu tiên khớp gần đầu; không phân biệt dấu (`hoc b` → `học bổng`). Bộ gợi ý được
+dựng trong bộ nhớ khi server khởi động (vài giây, tái sử dụng cache tách từ của chỉ mục)
+và dựng lại khi có commit chỉ mục mới; tìm kiếm không phải chờ. Không gợi ý trong cụm
+có ngoặc kép. Khác với gợi ý chính tả “Có phải bạn muốn tìm”, gợi ý từ khóa giúp hoàn
+thành truy vấn, không sửa lỗi.
+
 ### Tiếng Việt và xếp hạng
 
-Lập chỉ mục hai cặp trường: `title/content` theo token Unicode không dấu, và
-`title_words/content_words` theo từ VnCoreNLP nối bằng `_` rồi chuyển thường,
+Lập chỉ mục ba phần: `title/content/desc` theo token Unicode không dấu, và
+`title_words/content_words/desc_words` theo từ VnCoreNLP nối bằng `_` rồi chuyển thường,
 gấp dấu. Cùng mô hình được dùng khi truy vấn. Điểm BM25 ưu tiên tiêu đề ×3;
-các từ đã tách đóng góp thêm điểm ×0,4. Điều kiện khớp vẫn dựa trên trường
+các từ đã tách đóng góp thêm điểm ×0,4. Truy vấn nhiều từ được cộng điểm cụm (×2)
+khi các từ đứng liền nhau đúng thứ tự, cả khi gõ không dấu: `hoc sinh` xếp “học sinh”
+trên “Sinh học” dù tiêu đề sau chứa cả hai từ. Điều kiện khớp vẫn dựa trên trường
 token để truy vấn không dấu không mất kết quả khi mô hình tách từ khác nhau.
 Khớp cụm từ và cú pháp CLI dùng trường token để giữ thứ tự/cú pháp chính xác.
 Văn bản gốc có dấu vẫn được lưu để hiển thị.
+
+Các trường `title_exact/content_exact/desc_exact` giữ dấu và chữ thường, cộng điểm
+cho từ đúng dấu (×1,5) và cụm đúng dấu (×2) khi truy vấn có dấu. Điều kiện lấy ứng
+viên vẫn dùng bản bỏ dấu, nên giữ khả năng tìm không dấu. Các trọng số cần đánh giá
+thêm trên truy vấn thực tế; không bảo đảm mọi truy vấn đều có kết quả đúng ở đầu.
 
 Với tài liệu dài, trường tách từ phụ chỉ dùng 100.000 ký tự đầu để cộng điểm;
 trường token vẫn lập chỉ mục **toàn bộ nội dung**, vì vậy vẫn tìm được từ khóa
@@ -104,6 +208,7 @@ trong `index_report.json` và các từ nối `_` trong `terms.csv` để kiểm
 | `/api/health` | Kiểm tra dịch vụ và số tài liệu |
 | `/api/stats` | Số tài liệu, danh sách website, ngày lập chỉ mục |
 | `/api/search?q=học%20bổng` | Tìm kiếm; tùy chọn `domain`, `type=all/html/pdf/other`, `mode=all/any/phrase`, `page`, `size` |
+| `/api/suggest?q=hoc%20b` | Gợi ý từ khóa khi gõ; `size` 1–10 (mặc định 8), `ready=false` khi bộ gợi ý đang dựng |
 | `/api/document?id=...` | Văn bản và thông tin nguồn của một tài liệu |
 | `/api/export?q=...&format=csv` | Xuất kết quả với cùng bộ lọc, `format=csv/json` |
 
@@ -147,7 +252,8 @@ Word Segmenter*, LREC 2018. Giấy phép mô hình/thư viện nằm trong `.too
 ## Tạo chỉ mục Lucene và xuất kết quả tìm kiếm
 
 Công cụ Java dùng Apache Lucene 9.12.3; Python chỉ đảm nhiệm tải thư viện,
-biên dịch và gọi CLI. Cần JDK 11 trở lên. Công cụ tự tìm `JAVA_HOME`, `javac`
+biên dịch và gọi CLI. Mã biên dịch với `--release 11`; toàn bộ luồng (VnCoreNLP, Tika
+3.x) cần JDK 17 trở lên như ghi ở đầu README. Công cụ tự tìm `JAVA_HOME`, `javac`
 trong PATH, JDK của Android Studio hoặc các JDK trong `~/.jdks`.
 Chạy các lệnh từ thư mục gốc dự án; đường dẫn tương đối được tính từ đây.
 
@@ -211,8 +317,8 @@ Dữ liệu gốc và các URL khác vẫn được giữ trong SQLite/JSONL/ch�
 gộp, `duplicates_hidden` là số bản đã ẩn. `duplicate_count` cho biết số bản khớp
 trong nhóm. Trang chủ dùng `unique_documents`; báo cáo chỉ mục có
 `unique_search_results` và `search_duplicates_grouped`. Cần xây lại chỉ mục cũ để
-thêm khóa nhóm nội dung (schema 3).
-Tiêu đề có trọng số 3 và nội dung có trọng số 1; xếp hạng BM25. Truy vấn mặc định
+thêm trường giữ dấu, ngữ cảnh chính tả và ranh giới lời giới thiệu (schema 5).
+Tiêu đề có trọng số 3, nội dung có trọng số 1, giới thiệu `desc` có trọng số 0,5; xếp hạng BM25. Truy vấn mặc định
 yêu cầu đủ các từ (AND); `--domain` lọc chính xác một hostname, không bao gồm các
 miền con của hostname đó.
 
@@ -276,13 +382,15 @@ python -m hust_collect crawl --reference-json "D:\duong-dan\all_extracted_result
 
 Lệnh này **không sao chép** `title`/`content` cũ vào kết quả mới. Chỉ khi tải và bóc
 tách thành công, tài liệu mới được xuất. Mọi lượt crawl/reprocess/export sinh thêm
-`data/all_extracted_results.json`, là mảng JSON có đúng cấu trúc file mẫu:
+`data/all_extracted_results.json`, là mảng JSON theo file mẫu, bổ sung mô tả từ nguồn:
 
 ```json
 [
   {
     "url": "https://ten-mien.hust.edu.vn/bai-viet.html",
     "title": "Tiêu đề bài viết",
+    "description": "Mô tả do website cung cấp, nếu có",
+    "description_source": "description",
     "content": "Nội dung chính đã làm sạch",
     "olinks": [
       {"atext": "Văn bản liên kết", "dest": "https://ten-mien.hust.edu.vn/tai-lieu.pdf", "etext": "Văn bản quanh liên kết"}
@@ -388,6 +496,35 @@ python -m hust_collect reprocess --vncorenlp-dir "D:\models\vncorenlp" --tika-ur
 Mô hình phải có sẵn; script không tự tải. Áp dụng cùng cách xử lý cho truy vấn
 khi tích hợp Lucene, bảo toàn các token nhiều âm tiết đã nối bằng dấu gạch dưới.
 
+### Thu thập mô tả từ dữ liệu đã tải
+
+```powershell
+python -m hust_collect --data-dir data/hust descriptions
+# Nếu bị gián đoạn, chỉ tiếp tục các bản chưa kiểm tra hoặc bị lỗi:
+python -m hust_collect --data-dir data/hust descriptions --missing-only
+```
+
+Lệnh này chỉ đọc HTML gốc và metadata tài liệu đã lưu; không tải lại Web, không
+chạy Tika, không bóc tách lại nội dung chính. Sau đó cập nhật SQLite và xuất lại
+cả `documents.jsonl` lẫn `all_extracted_results.json`. Nếu có nhiều URL chuyển
+hướng đến cùng một trang, bản JSON ưu tiên bản ghi có mô tả.
+
+HTML ưu tiên `meta description`, rồi `og:description`, `twitter:description` và
+`description` của Article/NewsArticle/BlogPosting trong JSON-LD. Có thể đặt
+`description_xpath` theo miền trong `extractors.json`. PDF/Office dùng trường
+mô tả/abstract/subject rõ ràng trong metadata đã lưu; PDF dự phòng đọc `/Subject`
+từ tệp gốc. Không lấy tiêu đề, từ khóa hay đoạn đầu bài thay mô tả.
+
+- `description`: văn bản mô tả chuẩn hóa Unicode và khoảng trắng; `null` nếu không có.
+- `description_source`: tên trường nguồn, ví dụ `description`, `og:description`, `dc:description` hoặc `/Subject`.
+- JSONL còn có `description_status`: `found`, `not_provided`, `unavailable`, `error`;
+  và `description_checked_at`: thời gian kiểm tra tệp đã lưu, không phải thời gian tải Web.
+
+Các lượt crawl/reprocess tiếp theo cũng tự lấy mô tả. `snippet` của tìm kiếm vẫn
+là đoạn trích theo từ khóa, khác với `description` do nguồn cung cấp. Dữ liệu mô tả
+`description` được lưu trong các file dữ liệu, không đưa vào chỉ mục; phần giới thiệu được
+lập chỉ mục là trường `desc` tạo từ văn bản liên kết (mục “Liên kết ngược”).
+
 ## 6. Chạy lại và lịch cập nhật
 
 ```powershell
@@ -396,7 +533,7 @@ python -m hust_collect crawl --include-discovered --revisit-hours 24
 
 Mỗi lượt xử lý URL mới và URL đã tới lịch kiểm tra. Dùng ETag/Last-Modified nếu có;
 HTTP 304 tái sử dụng bản tải cũ để khám phá liên kết và xử lý lại. Hash nội dung chính,
-tiêu đề và ngày đăng xác định bài có thay đổi; hash tệp gốc lưu riêng.
+tiêu đề, ngày đăng và mô tả nếu có xác định bài có thay đổi; hash tệp gốc lưu riêng.
 Mỗi URL chỉ có một bản ghi hiện tại; đây không phải kho lịch sử mọi phiên bản.
 404 được đánh dấu gỡ sau 3 lượt kiểm tra, 410 ngay lập tức; lỗi tạm thời thử lại
 theo backoff, không xóa tài liệu. Bộ xuất chỉ ghi tài liệu còn active.
@@ -413,7 +550,7 @@ data/
   raw/<sha256>.bin     # Bytes gốc; tra MIME/URL tương ứng trong SQLite
   subdomains.txt      # Danh sách miền ở lần chạy discover
   documents.jsonl     # Bản xuất hiện tại, UTF-8, một tài liệu mỗi dòng
-  all_extracted_results.json # Mảng JSON bốn trường theo file mẫu
+  all_extracted_results.json # Mảng JSON gọn, gồm cả description và nguồn mô tả
 ```
 
 ```powershell
@@ -422,7 +559,8 @@ python -m hust_collect stats
 ```
 
 `documents.jsonl` tự xuất sau crawl/reprocess; export ghi lại snapshot, không append.
-Trường chính: `id`, `url`, `final_url`, `domain`, `source_url`, `title`, `content`,
+Trường chính: `id`, `url`, `final_url`, `domain`, `source_url`, `title`, `description`,
+`description_source`, `description_status`, `content`,
 `normalized_content`, `folded_content`, `segmented_content`, `segmentation`,
 `published_at`, `fetched_at`, `first_seen_at`, `updated_at`, `file_type`,
 `extraction_method`, `content_hash`, `duplicate_group`.

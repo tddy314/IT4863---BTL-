@@ -33,10 +33,13 @@
       <form id="search-form" role="search" class="search-form">
         <label class="sr-only" for="query">Từ khóa tìm kiếm</label>
         <svg viewBox="0 0 24 24" class="search-icon" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
-        <input id="query" name="q" type="search" maxlength="300" placeholder="Bạn đang tìm kiếm điều gì?" autocomplete="off" required>
+        <input id="query" name="q" type="search" maxlength="300" placeholder="Bạn đang tìm kiếm điều gì?" autocomplete="off" required role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="query-suggestions" aria-describedby="query-hint">
+        <ul id="query-suggestions" class="query-suggestions" role="listbox" aria-label="Gợi ý từ khóa" hidden></ul>
+        <span id="query-hint" class="sr-only">Gõ để xem gợi ý từ khóa; dùng mũi tên lên xuống để chọn.</span>
         <kbd class="shortcut" aria-hidden="true">/</kbd>
         <button type="submit" class="primary-button" id="search-submit">Tìm kiếm <span aria-hidden="true">→</span></button>
       </form>
+      <p class="search-tip">Dùng dấu ngoặc kép để tìm đúng cụm từ, ví dụ <button type="button" data-query='"học bổng"'>"học bổng"</button>.</p>
       <div class="suggestions" id="suggestions"><span>Thử tìm</span><button type="button" data-query="học bổng">Học bổng <span>↗</span></button><button type="button" data-query="tuyển sinh">Tuyển sinh <span>↗</span></button><button type="button" data-query="nghiên cứu khoa học">Nghiên cứu khoa học <span>↗</span></button></div>
     </section>
 

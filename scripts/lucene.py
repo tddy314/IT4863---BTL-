@@ -18,7 +18,7 @@ SOURCE = ROOT / 'lucene-search' / 'src' / 'HustSearch.java'
 SOURCES = sorted((ROOT / 'lucene-search' / 'src').glob('*.java'))
 ARTIFACTS = [(f'org/apache/lucene/{name}/9.12.3', f'{name}-9.12.3.jar')
              for name in ('lucene-core', 'lucene-analysis-common', 'lucene-queryparser',
-                          'lucene-queries', 'lucene-sandbox')]
+                          'lucene-queries', 'lucene-sandbox', 'lucene-suggest')]
 ARTIFACTS += [(f'com/fasterxml/jackson/core/{name}/2.18.3', f'{name}-2.18.3.jar')
               for name in ('jackson-core', 'jackson-databind', 'jackson-annotations')]
 

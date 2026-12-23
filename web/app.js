@@ -13,9 +13,22 @@ function node(tag, className, text) {
 }
 function fold(s) { return s.normalize('NFD').replace(/\p{M}/gu, '').replace(/đ/g, 'd').replace(/Đ/g, 'D').toLowerCase(); }
 function highlight(el, text) {
+  const query = state.q.replace(/[“”]/g, '"');
+  const phrases = [...query.matchAll(/"([^"]+)"/g)].map(m => fold(m[1]).replace(/\s+/g, ' ').trim()).filter(Boolean);
   const tokens = [...new Set(fold(state.q).match(/[\p{L}\p{N}]+/gu) || [])];
   const parts = text.split(/([\p{L}\p{N}\p{M}]+)/u);
-  for (const part of parts) el.append(tokens.includes(fold(part)) ? node('mark', '', part) : document.createTextNode(part));
+  for (let i = 0; i < parts.length;) {
+    let end = -1;
+    for (const phrase of phrases) {
+      let combined = '';
+      for (let j = i; j < Math.min(parts.length, i + phrase.split(' ').length * 2 + 2); j++) {
+        combined += parts[j];
+        if (fold(combined).replace(/\s+/g, ' ').trim() === phrase && /[\p{L}\p{N}]/u.test(parts[j])) { end = Math.max(end, j); break; }
+      }
+    }
+    if (end >= i) { el.append(node('mark', '', parts.slice(i, end + 1).join(''))); i = end + 1; }
+    else { const part = parts[i++]; el.append(tokens.includes(fold(part)) ? node('mark', '', part) : document.createTextNode(part)); }
+  }
 }
 function dateText(value) {
   if (!value) return '';
@@ -110,18 +123,26 @@ function resultCard(item) {
   const date = dateText(item.published_at);
   if (date) meta.append(node('span', '', '·'), node('span', '', date));
   if (item.file_type && item.file_type !== 'html') meta.append(node('span', 'tiny-badge', item.file_type.toUpperCase()));
+  if (item.link_only) meta.append(node('span', '', 'Giới thiệu qua liên kết'));
   if (item.duplicate_count > 1) meta.append(node('span', 'duplicate-note', `Đã gộp ${number.format(item.duplicate_count)} bản trùng`));
   const heading = node('h3');
   const title = node('button', 'result-title'); title.type = 'button';
-  const text = node('span'); highlight(text, item.title || 'Tài liệu không có tiêu đề'); title.append(text);
+  const text = node('span'); highlight(text, item.title || item.snippet?.slice(0, 120) || item.url); title.append(text);
   title.addEventListener('click', () => openDocument(item)); heading.append(title);
   const snippet = node('p', 'result-snippet'); highlight(snippet, item.snippet || '');
+  const expand = node('button', 'snippet-toggle', 'Xem thêm'); expand.type = 'button';
+  expand.setAttribute('aria-expanded', 'false');
+  expand.addEventListener('click', () => {
+    const expanded = snippet.classList.toggle('expanded');
+    expand.textContent = expanded ? 'Thu gọn' : 'Xem thêm';
+    expand.setAttribute('aria-expanded', String(expanded));
+  });
   const bottom = node('div', 'result-bottom');
-  const preview = node('button', '', 'Đọc nội dung'); preview.type = 'button';
+  const preview = node('button', '', item.link_only ? 'Xem giới thiệu' : 'Đọc nội dung'); preview.type = 'button';
   preview.addEventListener('click', () => openDocument(item)); bottom.append(preview);
   const url = safeUrl(item.url);
   if (url) { const a = node('a', '', 'Mở trang gốc ↗'); a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; bottom.append(a); }
-  row.append(meta, heading, snippet, bottom); return row;
+  row.append(meta, heading, snippet); if ((item.snippet || '').length > 150) row.append(expand); row.append(bottom); return row;
 }
 function pageButton(label, page, current = false, disabled = false, cls = '') {
   const button = node('button', cls, label); button.type = 'button'; button.disabled = disabled;
@@ -167,6 +188,17 @@ async function runSearch(push = true, scroll = false) {
     $('#results-summary').textContent = `${number.format(data.total_hits)} kết quả cho “${data.query}”`;
     $('#results-context').textContent = `Sắp xếp theo độ liên quan · ${number.format(data.elapsed_ms)} ms`;
     $('#results').replaceChildren(...data.results.map(resultCard));
+    if (data.suggestion) {
+      const suggestion = node('p', 'result-snippet', data.suggestion_type === 'accent' ? 'Tìm với từ khóa có dấu: ' : 'Có phải bạn muốn tìm: ');
+      const button = node('button', 'text-button', data.suggestion);
+      button.type = 'button';
+      button.addEventListener('click', () => startQuery(data.suggestion));
+      suggestion.append(button);
+      suggestion.setAttribute('role', 'status');
+      const keep = node('span', '', ' · Kết quả bên dưới vẫn theo từ khóa bạn đã nhập.');
+      suggestion.append(keep);
+      $('#results').prepend(suggestion);
+    }
     if (!data.results.length) {
       const filtered = state.domain || state.type !== 'all';
       $('#results').append(stateCard('Chưa tìm thấy kết quả', 'Thử từ khóa ngắn hơn, bỏ bớt bộ lọc hoặc tìm những bài chứa ít nhất một từ.', filtered ? 'Bỏ bộ lọc website và tài liệu' : 'Tìm với ít nhất một từ', () => {
@@ -219,6 +251,13 @@ async function openDocument(item) {
     if (url) { const a = node('a', '', 'Mở trang gốc ↗'); a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; details.append(a); }
     const content = node('div', 'document-content', data.content);
     body.replaceChildren(heading, details, content, node('p', 'document-note', data.truncated ? 'Nội dung dài được rút gọn. Mở trang gốc để đọc đầy đủ.' : 'Đây là văn bản đã thu thập. Định dạng và nội dung mới nhất có tại trang gốc.'));
+    if (data.desc) {
+      body.insertBefore(node('h3', '', 'Nội dung giới thiệu'), content);
+      body.insertBefore(node('div', 'document-content', data.desc), content);
+      if (data.desc_truncated) body.insertBefore(node('p', 'document-note', 'Phần giới thiệu dài được rút gọn khi hiển thị.'), content);
+      if (data.content) body.insertBefore(node('h3', '', 'Nội dung chính'), content);
+    }
+    if (data.link_only) body.append(node('p', 'document-note', 'Trang này được biết đến qua liên kết; chưa thu thập nội dung chính.'));
   } catch (error) {
     if (!signal.aborted) {
       const card = stateCard('Chưa tải được tài liệu', error.message, 'Thử lại', () => { dialog.close(); openDocument(item); });
@@ -230,7 +269,65 @@ function startQuery(q) {
   $$('dialog[open]').forEach(d => d.close());
   state.q = q.trim(); state.page = 1; syncControls(); runSearch();
 }
-$('#search-form').addEventListener('submit', event => { event.preventDefault(); startQuery($('#query').value); });
+// Keyword suggestions (autocomplete) from /api/suggest, as an ARIA combobox.
+const typeahead = {timer: 0, controller: null, items: [], active: -1};
+function closeSuggestions() {
+  clearTimeout(typeahead.timer); typeahead.controller?.abort();
+  typeahead.items = []; typeahead.active = -1;
+  const list = $('#query-suggestions'); list.hidden = true; list.replaceChildren();
+  $('#query').setAttribute('aria-expanded', 'false'); $('#query').removeAttribute('aria-activedescendant');
+}
+function markActive(index) {
+  typeahead.active = index;
+  $$('#query-suggestions li').forEach((li, i) => li.setAttribute('aria-selected', String(i === index)));
+  if (index >= 0) { $('#query').setAttribute('aria-activedescendant', `suggestion-${index}`); $(`#suggestion-${index}`).scrollIntoView({block: 'nearest'}); }
+  else $('#query').removeAttribute('aria-activedescendant');
+}
+function suggestionItem(text, index, typed) {
+  const li = node('li'); li.id = `suggestion-${index}`; li.setAttribute('role', 'option'); li.setAttribute('aria-selected', 'false');
+  // Bold the words the user has not typed yet, like most search boxes.
+  const tokens = fold(typed).match(/[\p{L}\p{N}]+/gu) || [];
+  const span = node('span');
+  for (const part of text.split(/(\s+)/)) {
+    const typedWord = /\S/.test(part) && tokens.some(t => fold(part).startsWith(t));
+    span.append(typedWord || !/\S/.test(part) ? document.createTextNode(part) : node('strong', '', part));
+  }
+  li.append(span);
+  li.addEventListener('mousedown', event => event.preventDefault());
+  li.addEventListener('click', () => { closeSuggestions(); startQuery(text); });
+  return li;
+}
+async function loadSuggestions(typed) {
+  typeahead.controller?.abort(); typeahead.controller = new AbortController();
+  const {signal} = typeahead.controller;
+  try {
+    const data = await api('/api/suggest?' + new URLSearchParams({q: typed}), signal);
+    if (signal.aborted || $('#query').value.trim() !== typed || document.activeElement !== $('#query')) return;
+    typeahead.items = data.suggestions; typeahead.active = -1;
+    const list = $('#query-suggestions');
+    list.replaceChildren(...data.suggestions.map((text, i) => suggestionItem(text, i, typed)));
+    list.hidden = !data.suggestions.length;
+    $('#query').setAttribute('aria-expanded', String(!list.hidden));
+  } catch { if (!signal.aborted) closeSuggestions(); }
+}
+$('#query').addEventListener('input', () => {
+  clearTimeout(typeahead.timer);
+  const typed = $('#query').value.trim();
+  if ([...typed].length < 2 || /["“”]/.test(typed)) { closeSuggestions(); return; }
+  typeahead.timer = setTimeout(() => loadSuggestions(typed), 150);
+});
+$('#query').addEventListener('keydown', event => {
+  const count = typeahead.items.length;
+  if ($('#query-suggestions').hidden || !count) return;
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    markActive(event.key === 'ArrowDown' ? (typeahead.active + 1) % count : (typeahead.active - 1 + count) % count);
+  } else if (event.key === 'Enter' && typeahead.active >= 0) {
+    event.preventDefault(); const text = typeahead.items[typeahead.active]; closeSuggestions(); startQuery(text);
+  } else if (event.key === 'Escape') { event.preventDefault(); closeSuggestions(); }
+});
+$('#query').addEventListener('blur', closeSuggestions);
+$('#search-form').addEventListener('submit', event => { event.preventDefault(); closeSuggestions(); startQuery($('#query').value); });
 $$('[data-query]').forEach(button => button.addEventListener('click', () => startQuery(button.dataset.query)));
 $('#domain').addEventListener('change', event => { state.domain = event.target.value; state.page = 1; runSearch(); });
 $('#mode').addEventListener('change', event => { state.mode = event.target.value; state.page = 1; runSearch(); });

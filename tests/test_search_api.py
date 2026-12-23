@@ -130,6 +130,39 @@ class SearchApiTests(unittest.TestCase):
         self.assertTrue(rows[0]['title'].startswith("'="))
         self.assertEqual(len(self.get('/api/export', q='học bổng')['results']), 17)
 
+    def test_quotes_and_spelling_suggestion(self):
+        self.assertEqual(self.get('/api/search', q='"bổng học"')['total_hits'], 0)
+        self.assertEqual(self.get('/api/search', q='"học bổng"')['total_hits'], 17)
+        self.assertEqual(self.get('/api/search', q='"học bổng" sinh')['total_hits'], 16)
+        typo = self.get('/api/search', q='hocc bong')
+        self.assertEqual(typo['total_hits'], 0)
+        self.assertEqual(typo['suggestion'], 'học bổng')
+        self.assertEqual(self.get('/api/search', q='hoc bong')['suggestion'], 'học bổng')
+        self.assertIsNone(self.get('/api/search', q='"hocc bong"')['suggestion'])
+
+    def test_keyword_suggestions(self):
+        # Built in the background after startup; searches never wait for it.
+        for _ in range(100):
+            data = self.get('/api/suggest', q='hoc b')
+            if data['ready']: break
+            time.sleep(.1)
+        else:
+            self.fail('Keyword suggester was not built')
+        self.assertIn('học bổng', data['suggestions'])
+        self.assertIn('học bổng', self.get('/api/suggest', q='Học B')['suggestions'])
+        # The accented form of what was typed comes first; the exact typed text is not repeated.
+        self.assertEqual(self.get('/api/suggest', q='hoc bong')['suggestions'][0], 'học bổng')
+        self.assertNotIn('học bổng', self.get('/api/suggest', q='học bổng')['suggestions'])
+        self.assertLessEqual(len(self.get('/api/suggest', q='h', size=10)['suggestions']), 10)
+        # Fewer than three distinct documents: not suggested.
+        self.assertEqual(self.get('/api/suggest', q='quy ch')['suggestions'], [])
+        for q in ('', 'h', '"học b', 'zzzz'):
+            with self.subTest(q=q):
+                self.assertEqual(self.get('/api/suggest', q=q)['suggestions'], [])
+        with self.assertRaises(HTTPError) as caught:
+            self.get('/api/suggest', q='x' * 101)
+        self.assertEqual(caught.exception.code, 400)
+
     def test_validation_http_and_static_scope(self):
         for params in ({'q': ''}, {'q': 'x'*301}, {'q': 'học', 'page': 0},
                        {'q': 'học', 'size': 51}, {'q': 'học', 'type': 'exe'},

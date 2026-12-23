@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import gzip
 import io
+from itertools import islice
 import json
 import logging
 from pathlib import Path
@@ -20,7 +22,8 @@ from lxml import etree
 import requests
 
 from .processing import (digest, extract_document, extract_html, fold_text,
-                         is_document, normalize_text, sitemap_links, tree_for)
+                         is_document, normalize_text, sitemap_links, tree_for,
+                         extract_description, description_from_metadata, pdf_metadata)
 
 LOG = logging.getLogger('hust_collect')
 ROOT = 'hust.edu.vn'
@@ -121,8 +124,11 @@ class Store:
         return value, relative.as_posix()
 
     def document(self, url, record):
-        # Metadata changes (title/date) count as updates as well as body changes.
-        content_hash = digest(json.dumps({k: record.get(k) for k in ('title', 'content', 'published_at')},
+        # Keep the legacy signature when no explicit description exists.
+        keys = ('title', 'content', 'published_at')
+        if record.get('description'):
+            keys += ('description', 'description_source')
+        content_hash = digest(json.dumps({k: record.get(k) for k in keys},
                                          ensure_ascii=False, sort_keys=True).encode('utf-8'))
         previous = self.db.execute('SELECT record,content_hash FROM documents WHERE url=?', (url,)).fetchone()
         now = utc_now()
@@ -282,6 +288,8 @@ class Crawler:
         record['segmented_content'] = ('\n'.join(self.segmenter.word_segment(record['content']))
                                         if self.segmenter else None)
         record['segmentation'] = 'vncorenlp' if self.segmenter else 'not_applied'
+        if record.get('description_status'):
+            record['description_checked_at'] = utc_now()
         record.update(domain=urlsplit(final_url).hostname, source_url=row['source_url'],
                       final_url=final_url, fetched_at=utc_now())
         return self.store.document(url, record)
@@ -440,28 +448,101 @@ def discover(args, store):
     print(json.dumps({'imported_hosts': len(hosts), 'list': str(path)}, ensure_ascii=False))
 
 
+def _saved_description(row, directory, config):
+    record = json.loads(row['record'])
+    try:
+        destination = row['final_url'] or record.get('final_url') or row['url']
+        attachment = is_document(destination, row['mime'] or '') or record.get('kind') == 'document'
+        if attachment:
+            metadata = record.get('metadata') or {}
+            fields = description_from_metadata(metadata)
+            if fields['description'] is None and not metadata and row['raw_path'] and (
+                    record.get('file_type') == 'pdf' or row['mime'] == 'application/pdf'):
+                raw = (directory / row['raw_path']).resolve()
+                if not raw.is_relative_to(directory):
+                    raise ValueError('Raw path outside dataset')
+                fields = description_from_metadata(pdf_metadata(raw.read_bytes()))
+        elif row['raw_path']:
+            raw = (directory / row['raw_path']).resolve()
+            if not raw.is_relative_to(directory):
+                raise ValueError('Raw path outside dataset')
+            fields = extract_description(raw.read_bytes(), row['encoding'],
+                (config or {}).get(urlsplit(destination).hostname, {}))
+        else:
+            fields = {'description': record.get('description'),
+                      'description_source': record.get('description_source'),
+                      'description_status': 'unavailable'}
+    except Exception as exc:
+        LOG.warning('Description unavailable for %s: %s', row['url'], exc)
+        fields = {'description': record.get('description'),
+                  'description_source': record.get('description_source'),
+                  'description_status': 'error'}
+    return record, fields
+
+
+def collect_descriptions(store, config=None, missing_only=False):
+    """Enrich active records using saved HTML and attachment metadata, without HTTP."""
+    counts = Counter()
+    sources = Counter()
+    store.db.execute('PRAGMA cache_size=-65536')
+    where = "d.active=1"
+    if missing_only:
+        where += " AND (json_extract(d.record,'$.description_checked_at') IS NULL OR json_extract(d.record,'$.description_status') IN ('error','unavailable'))"
+    total = store.db.execute('SELECT COUNT(*) FROM documents d WHERE ' + where).fetchone()[0]
+    rows = store.db.execute('''SELECT d.url,d.record,u.raw_path,u.encoding,u.mime,u.final_url
+        FROM documents d LEFT JOIN urls u ON u.url=d.url WHERE ''' + where + ' ORDER BY d.url')
+    processed = 0
+    # Bound queued records; workers only read files. All SQLite writes stay on
+    # this thread, and descriptions are consumed in stable URL order.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        while batch := list(islice(rows, 32)):
+            results = pool.map(lambda row: _saved_description(row, store.directory, config), batch)
+            for row, (record, fields) in zip(batch, results):
+                record.update(fields, description_checked_at=utc_now())
+                store.document(row['url'], record)
+                counts[fields['description_status']] += 1
+                if fields.get('description'):
+                    sources[fields['description_source'] or 'unknown'] += 1
+                processed += 1
+                if processed % 100 == 0:
+                    store.db.commit()
+                if processed % 500 == 0:
+                    LOG.info('Checked descriptions for %d/%d records: %s', processed, total, dict(counts))
+    store.db.commit()
+    return {'checked': sum(counts.values()), 'statuses': dict(counts), 'sources': dict(sources)}
+
+
 def export_data(store, output=None):
     target = Path(output) if output else store.directory / 'documents.jsonl'
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + '.tmp')
     count = 0
     with temporary.open('w', encoding='utf-8', newline='\n') as stream:
-        for row in store.db.execute('SELECT record FROM documents WHERE active=1 ORDER BY url'):
+        for row in store.db.execute('SELECT url,record FROM documents WHERE active=1 ORDER BY url'):
             stream.write(row['record'] + '\n')
             count += 1
     temporary.replace(target)
-    # Keep the enriched JSONL for Lucene and export exactly the supplied sample schema.
+    # Include explicit source descriptions in the compact JSON export as well.
     sample_target = store.directory / 'all_extracted_results.json'
     sample_temporary = sample_target.with_name(sample_target.name + '.tmp')
     seen_destinations = set()
+    preferred = {}
+    for row in store.db.execute('SELECT url,record FROM documents WHERE active=1 ORDER BY url'):
+        record = json.loads(row['record'])
+        dest = record.get('final_url') or row['url']
+        candidate = (row['url'], bool(record.get('description')))
+        if dest not in preferred or (candidate[1] and not preferred[dest][1]):
+            preferred[dest] = candidate
     with sample_temporary.open('w', encoding='utf-8', newline='\n') as stream:
         stream.write('[\n')
-        for row in store.db.execute('SELECT record FROM documents WHERE active=1 ORDER BY url'):
+        for row in store.db.execute('SELECT url,record FROM documents WHERE active=1 ORDER BY url'):
             record = json.loads(row['record'])
             destination = record.get('final_url') or record['url']
-            if destination in seen_destinations:
+            if destination in seen_destinations or preferred[destination][0] != row['url']:
                 continue
             compatible = {'url': destination, 'title': record['title'],
+                          'description': record.get('description'),
+                          'description_source': record.get('description_source'),
                           'content': record['content'], 'olinks': record.get('olinks') or []}
             if seen_destinations:
                 stream.write(',\n')
@@ -507,6 +588,9 @@ def parser():
         sub.add_argument('--vncorenlp-dir', help='Optional existing VnCoreNLP model directory (requires py_vncorenlp and Java)')
     e = subs.add_parser('export', help='Export current active documents for Lucene ingestion')
     e.add_argument('--output')
+    descriptions = subs.add_parser('descriptions', help='Collect source descriptions from saved raw files; no HTTP')
+    descriptions.add_argument('--extractors', default='extractors.json')
+    descriptions.add_argument('--missing-only', action='store_true', help='Resume unchecked records and retry unavailable/error records')
     subs.add_parser('stats', help='Show discovered hosts, frontier state and extracted document counts')
     return p
 
@@ -570,6 +654,10 @@ def main():
             print(json.dumps(export_data(store), ensure_ascii=False))
         elif args.command == 'export':
             print(json.dumps(export_data(store, args.output), ensure_ascii=False))
+        elif args.command == 'descriptions':
+            config = json.loads(Path(args.extractors).read_text(encoding='utf-8')) if args.extractors else {}
+            print(json.dumps(collect_descriptions(store, config, args.missing_only), ensure_ascii=False))
+            print(json.dumps(export_data(store), ensure_ascii=False))
         elif args.command == 'stats':
             result = {
                 'discovered_hosts': store.db.execute('SELECT COUNT(*) FROM domains').fetchone()[0],
